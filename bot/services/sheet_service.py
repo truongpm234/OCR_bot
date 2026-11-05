@@ -3,6 +3,7 @@ import logging
 from typing import Optional, List, Dict
 from app.helpers import (
     get_gspread_client,
+    get_target_worksheet,
     GOOGLE_SHEETS_ENABLED,
     GOOGLE_SHEETS_NAME,
     _normalize,
@@ -58,7 +59,7 @@ class SheetService:
 
             # This can raise gspread.exceptions.APIError, httpx.HTTPError, etc.
             spreadsheet = gsclient.open(GOOGLE_SHEETS_NAME)
-            worksheet   = spreadsheet.get_worksheet(0)
+            worksheet   = get_target_worksheet(spreadsheet)
             all_values  = worksheet.get_all_values()
 
             if not all_values or len(all_values) < 2:

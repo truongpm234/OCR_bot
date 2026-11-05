@@ -280,6 +280,8 @@ Configure your `.env` variables according to the table below:
 | `IMAGE_MAX_DIMENSION`| No | `1600` | Maximum dimension for image downsampling | `1600` |
 | `IMAGE_JPEG_QUALITY` | No | `85` | JPEG quality during image compression | `85` |
 | `GOOGLE_SHEETS_NAME` | No | `OCR_EQ_PARSER` | Target Google Sheet title | `OCR_EQ_PARSER` |
+| `GOOGLE_SHEETS_TAB_INDEX` | No | `0` | 0-based tab/sheet index | `0` |
+| `GOOGLE_SHEETS_TAB_NAME` | No | — | Target tab/sheet name (overrides index if set) | `Sheet1` |
 | `GOOGLE_SHEETS_CREDENTIALS_PATH` | No | `credentials.json` | Path to Google Service Account JSON | `credentials.json` |
 | `GOOGLE_SHEETS_CREDENTIALS_JSON` | No | — | Raw JSON string of credentials (for cloud envs) | `{"type": "service_account", ...}` |
 | `GOOGLE_SHEETS_DEDUP_ENABLED` | No | `true` | Enables/disables duplicate checking | `true` |

@@ -39,6 +39,8 @@ from app.config import (
     GOOGLE_SHEETS_CREDENTIALS_JSON,
     GOOGLE_SHEETS_CREDENTIALS_PATH,
     GOOGLE_SHEETS_NAME,
+    GOOGLE_SHEETS_TAB_NAME,
+    GOOGLE_SHEETS_TAB_INDEX,
     GOOGLE_SHEETS_ENABLED,
     GOOGLE_SHEETS_DEDUP_ENABLED,
     logger,
@@ -592,6 +594,13 @@ def get_gspread_client():
     return _gspread_client
 
 
+def get_target_worksheet(spreadsheet: gspread.Spreadsheet) -> gspread.Worksheet:
+    """Return the configured worksheet based on GOOGLE_SHEETS_TAB_NAME or GOOGLE_SHEETS_TAB_INDEX."""
+    if GOOGLE_SHEETS_TAB_NAME:
+        return spreadsheet.worksheet(GOOGLE_SHEETS_TAB_NAME)
+    return spreadsheet.get_worksheet(GOOGLE_SHEETS_TAB_INDEX)
+
+
 # ── Google Sheets Normalization Maps ─────────────────────────────────────────
 KEY_MAPPING = {
     "Mã MMTB": ["mã mmtb", "mã máy", "ma mmtb", "ma may", "má"],
@@ -710,7 +719,7 @@ def append_results_to_sheet_sync(
     try:
         logger.info(f"[{source}] Opening Google Sheet: '{GOOGLE_SHEETS_NAME}'...")
         spreadsheet = client.open(GOOGLE_SHEETS_NAME)
-        worksheet   = spreadsheet.get_worksheet(0)
+        worksheet   = get_target_worksheet(spreadsheet)
 
         # ── Ensure header row exists ───────────────────────────────────────
         existing = worksheet.get_all_values()
@@ -822,7 +831,7 @@ def lookup_row_by_mmtb_sync(mmtb_code: str) -> Optional[dict]:
 
     try:
         spreadsheet = gsclient.open(GOOGLE_SHEETS_NAME)
-        worksheet   = spreadsheet.get_worksheet(0)
+        worksheet   = get_target_worksheet(spreadsheet)
         all_values  = worksheet.get_all_values()
 
         if not all_values or len(all_values) < 2:
@@ -890,7 +899,7 @@ def update_row_in_sheet_sync(
 
     try:
         spreadsheet = gsclient.open(GOOGLE_SHEETS_NAME)
-        worksheet   = spreadsheet.get_worksheet(0)
+        worksheet   = get_target_worksheet(spreadsheet)
 
         num_cols  = len(row_data)
         col_end   = chr(ord('A') + num_cols - 1)          # e.g. 6 cols → 'F'
