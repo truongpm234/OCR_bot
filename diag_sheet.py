@@ -14,17 +14,21 @@ load_dotenv()
 from app.config import (
     GOOGLE_SHEETS_ENABLED,
     GOOGLE_SHEETS_NAME,
+    GOOGLE_SHEETS_TAB_NAME,
+    GOOGLE_SHEETS_TAB_INDEX,
     GOOGLE_SHEETS_CREDENTIALS_JSON,
     GOOGLE_SHEETS_CREDENTIALS_PATH,
 )
-from app.helpers import get_gspread_client
+from app.helpers import get_gspread_client, get_target_worksheet
 
 print("=" * 60)
-print(f"GOOGLE_SHEETS_ENABLED : {GOOGLE_SHEETS_ENABLED}")
-print(f"GOOGLE_SHEETS_NAME    : {GOOGLE_SHEETS_NAME!r}")
-print(f"Credentials JSON env  : {'SET' if GOOGLE_SHEETS_CREDENTIALS_JSON else 'NOT SET'}")
-print(f"Credentials file path : {GOOGLE_SHEETS_CREDENTIALS_PATH}")
-print(f"Credentials file exist: {os.path.exists(GOOGLE_SHEETS_CREDENTIALS_PATH)}")
+print(f"GOOGLE_SHEETS_ENABLED   : {GOOGLE_SHEETS_ENABLED}")
+print(f"GOOGLE_SHEETS_NAME      : {GOOGLE_SHEETS_NAME!r}")
+print(f"GOOGLE_SHEETS_TAB_NAME  : {GOOGLE_SHEETS_TAB_NAME!r}")
+print(f"GOOGLE_SHEETS_TAB_INDEX : {GOOGLE_SHEETS_TAB_INDEX}")
+print(f"Credentials JSON env    : {'SET' if GOOGLE_SHEETS_CREDENTIALS_JSON else 'NOT SET'}")
+print(f"Credentials file path   : {GOOGLE_SHEETS_CREDENTIALS_PATH}")
+print(f"Credentials file exist  : {os.path.exists(GOOGLE_SHEETS_CREDENTIALS_PATH)}")
 print("=" * 60)
 
 if not GOOGLE_SHEETS_ENABLED:
@@ -41,7 +45,7 @@ print("  [OK] gspread client connected")
 print(f"\nOpening sheet: {GOOGLE_SHEETS_NAME!r}...")
 try:
     spreadsheet = client.open(GOOGLE_SHEETS_NAME)
-    worksheet   = spreadsheet.get_worksheet(0)
+    worksheet   = get_target_worksheet(spreadsheet)
     print(f"  [OK] Sheet opened. Worksheet: {worksheet.title!r}")
 except Exception as e:
     print(f"  [FAIL] Failed to open sheet: {e}")

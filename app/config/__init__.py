@@ -44,6 +44,11 @@ GOOGLE_SHEETS_CREDENTIALS_PATH = os.getenv(
     os.path.join(BASE_DIR, "credentials.json")
 ).strip()
 GOOGLE_SHEETS_NAME = os.getenv("GOOGLE_SHEETS_NAME", "OCR_EQ_PARSER").strip()
+GOOGLE_SHEETS_TAB_NAME = os.getenv("GOOGLE_SHEETS_TAB_NAME", "").strip()
+try:
+    GOOGLE_SHEETS_TAB_INDEX = int(os.getenv("GOOGLE_SHEETS_TAB_INDEX", "0").strip())
+except ValueError:
+    GOOGLE_SHEETS_TAB_INDEX = 0
 GOOGLE_SHEETS_ENABLED = bool(GOOGLE_SHEETS_CREDENTIALS_JSON) or os.path.exists(GOOGLE_SHEETS_CREDENTIALS_PATH)
 # Set to "false" in .env to allow all rows through without duplicate filtering
 GOOGLE_SHEETS_DEDUP_ENABLED = os.getenv("GOOGLE_SHEETS_DEDUP_ENABLED", "true").strip().lower() not in ("false", "0", "no")
@@ -115,6 +120,7 @@ def validate_config():
 
     if GOOGLE_SHEETS_ENABLED:
         source = "Environment variable (JSON)" if GOOGLE_SHEETS_CREDENTIALS_JSON else f"File ({GOOGLE_SHEETS_CREDENTIALS_PATH})"
-        logger.info(f"Google Sheets Integration: active. Sheet Name: {GOOGLE_SHEETS_NAME}, Credentials Source: {source}")
+        target_tab = f"Tab Name: '{GOOGLE_SHEETS_TAB_NAME}'" if GOOGLE_SHEETS_TAB_NAME else f"Tab Index: {GOOGLE_SHEETS_TAB_INDEX}"
+        logger.info(f"Google Sheets Integration: active. Sheet Name: {GOOGLE_SHEETS_NAME} ({target_tab}), Credentials Source: {source}")
     else:
         logger.warning("Google Sheets Integration: inactive (Neither GOOGLE_SHEETS_CREDENTIALS_JSON env nor local credentials.json file found)")
