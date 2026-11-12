@@ -12,4 +12,9 @@ pillow>=10.0.0
 oauth2client
 python-telegram-bot
 requests
+python-telegram-bot>=21.0
+# QR code generation (BSD-2). [pil] pulls the Pillow shim we already depend on,
+# so this adds exactly one package. Lazy-imported: a missing package only
+# disables QR output, it never stops the bot from starting.
+qrcode[pil]>=7.4.2
 

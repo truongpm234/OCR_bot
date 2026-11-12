@@ -22,4 +22,24 @@ services:
         sync: true
       - key: GEMINI_MODEL
         value: "gemini-2.5-flash-lite"
+      - key: GOOGLE_SHEETS_NAME
+        value: "OCR_EQ_PARSER"
+      - key: GOOGLE_SHEETS_TAB_INDEX
+        value: "0"
+      - key: GOOGLE_SHEETS_DEDUP_ENABLED
+        value: "true"
+      # QR code — bot username (no @) is required for the deep link / QRCODE cell
+      - key: TELEGRAM_BOT_USERNAME
+        sync: true
+      - key: QR_ENABLED
+        value: "true"
+      - key: QR_BOX_SIZE
+        value: "8"
+      - key: QR_BORDER
+        value: "2"
+      - key: QR_ERROR_CORRECTION
+        value: "M"
+      - key: QR_TZ
+        value: "Asia/Ho_Chi_Minh"
+
 

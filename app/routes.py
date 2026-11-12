@@ -15,6 +15,7 @@ from app.helpers import (
     validate_upload_gemini,
     verify_image_bytes,
     call_gemini_ocr,
+    call_gemini_ocr_rotating,
     check_gemini_connectivity,
     logger,
 )
@@ -157,15 +158,26 @@ async def process_single_gemini(file: UploadFile, model_index: int = 1) -> OCRRe
     # 3. Verify image bytes using PIL (offloaded to threadpool)
     image = await asyncio.to_thread(verify_image_bytes, file_bytes)
 
-    # 4. Call Gemini OCR (offloaded to threadpool)
+    # 4. Call Gemini OCR with automatic key rotation (offloaded to threadpool).
+    #    Tries the requested key first, then fails over to any other configured
+    #    key whose quota is not exhausted.
     try:
-        response = await asyncio.to_thread(call_gemini_ocr, image, model_index)
+        response, used_index = await asyncio.to_thread(
+            call_gemini_ocr_rotating, image, model_index
+        )
+        if used_index != model_index:
+            logger.warning(
+                f"'{file.filename}': requested key {model_index}, served by key {used_index}."
+            )
     except APIError as api_err:
         logger.error(f"Gemini APIError (code={api_err.code}) for '{file.filename}': {api_err.message}")
         if api_err.code == 429 or api_err.status == "RESOURCE_EXHAUSTED":
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"OCR service temporarily overloaded for '{file.filename}'. Please retry later."
+                detail=(
+                    f"All Gemini API keys are out of quota for '{file.filename}'. "
+                    "Add another key to .env (GEMINI_API_KEY_2..5) or retry later."
+                )
             )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

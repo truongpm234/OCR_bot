@@ -14,27 +14,27 @@ PADDLE_API_SECRET = os.getenv("PADDLE_API_SECRET", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 if GEMINI_API_KEY.startswith("your_gemini_api_key"):
     GEMINI_API_KEY = ""
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
 GEMINI_API_KEY_2 = os.getenv("GEMINI_API_KEY_2", "").strip()
 if GEMINI_API_KEY_2.startswith("your_gemini_api_key"):
     GEMINI_API_KEY_2 = ""
-GEMINI_MODEL_2 = os.getenv("GEMINI_MODEL_2", "gemini-2.5-flash-lite").strip()
+GEMINI_MODEL_2 = os.getenv("GEMINI_MODEL_2", "gemini-3.5-flash-lite").strip()
 
 GEMINI_API_KEY_3 = os.getenv("GEMINI_API_KEY_3", "").strip()
 if GEMINI_API_KEY_3.startswith("your_gemini_api_key"):
     GEMINI_API_KEY_3 = ""
-GEMINI_MODEL_3 = os.getenv("GEMINI_MODEL_3", "gemini-2.5-pro").strip()
+GEMINI_MODEL_3 = os.getenv("GEMINI_MODEL_3", "gemini-3.6-flash").strip()
 
 GEMINI_API_KEY_4 = os.getenv("GEMINI_API_KEY_4", "").strip()
 if GEMINI_API_KEY_4.startswith("your_gemini_api_key"):
     GEMINI_API_KEY_4 = ""
-GEMINI_MODEL_4 = os.getenv("GEMINI_MODEL_4", "gemini-2.5-pro").strip()
+GEMINI_MODEL_4 = os.getenv("GEMINI_MODEL_4", "gemini-3.6-flash").strip()
 
 GEMINI_API_KEY_5 = os.getenv("GEMINI_API_KEY_5", "").strip()
 if GEMINI_API_KEY_5.startswith("your_gemini_api_key"):
     GEMINI_API_KEY_5 = ""
-GEMINI_MODEL_5 = os.getenv("GEMINI_MODEL_5", "gemini-2.5-pro").strip()
+GEMINI_MODEL_5 = os.getenv("GEMINI_MODEL_5", "gemini-3.6-flash").strip()
 
 # Google Sheets configurations
 GOOGLE_SHEETS_CREDENTIALS_JSON = os.getenv("GOOGLE_SHEETS_CREDENTIALS_JSON", "").strip()
@@ -58,6 +58,11 @@ PORT = int(os.getenv("PORT", "8000"))
 POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "0.5"))
 MAX_WAIT_SECONDS = int(os.getenv("MAX_WAIT_SECONDS", "300"))
 PADDLE_MODEL = os.getenv("MODEL", "PaddleOCR-VL-1.6").strip()
+# PaddleOCR is only usable once both the endpoint and the token are present.
+# The bot hides its "Paddle OCR" buttons when this is False, so users are not
+# offered an engine that can only answer 503. Populate PADDLE_BASE_URL +
+# PADDLE_API_KEY in .env to bring the buttons back.
+PADDLE_ENABLED = bool(PADDLE_BASE_URL and PADDLE_API_KEY)
 IMAGE_MAX_DIMENSION = int(os.getenv("IMAGE_MAX_DIMENSION", "1600"))
 IMAGE_JPEG_QUALITY = int(os.getenv("IMAGE_JPEG_QUALITY", "85"))
 

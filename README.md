@@ -49,6 +49,8 @@ This project delivers a dual-service architecture:
 - **Manual Equipment Addition (`/n`)**: Enter asset tags manually without a photo. Supports skipping unlabelled equipment, automatically storing `CHƯA CÓ MÃ`.
 - **Equipment Code Validation**: Validates all asset IDs against the factory code standard (`^B\d{8}$` — capital letter `B` followed by exactly 8 digits). Warnings let users correct mistakes or intentionally force-save non-standard tags.
 - **Sheet Duplicate Prevention**: Queries Google Sheets before persisting any record to prevent duplicate entries, warning the operator if a record with the same `Mã MMTB` already exists.
+- **Per-Equipment QR Labels (NEW)**: Every successful save also returns a **QR code** for that machine (batch saves get one combined grid image). The QR is a two-line payload: line 1 is self-contained plain text that any phone camera reads **offline**, line 2 is a Telegram deep link that opens the bot on the *live* sheet row. A scan also offers **Sửa thiết bị này** (jump straight into the `/f` edit flow) and **Gửi lại mã QR**. Labels can be re-issued any time with `/qr [mã_mmtb]`.
+
 
 ### Extracted Machine Tag Fields
 
@@ -63,8 +65,43 @@ This project delivers a dual-service architecture:
 
 ### Output Format
 - **Telegram Preview**: Clean Markdown card with emoji badges, execution timing, and expandable raw JSON inspection block.
-- **Google Sheets Tabular Columns**:
-  `[TÊN MMTB, Mã MMTB, MODEL, XƯỞNG, VỊ TRÍ, TRẠNG THÁI]`
+- **Telegram QR Photo**: A PNG label (single) or a 3-column grid (batch), sent only **after** the row is confirmed written.
+- **Google Sheets Tabular Columns** (8 columns, A–H):
+  `[TÊN MMTB, Mã MMTB, MODEL, XƯỞNG, VỊ TRÍ, TRẠNG THÁI, NOTE, QRCODE]`
+
+### Sheets Write Contract
+The save path distinguishes exactly three outcomes, and every call site handles all of them:
+
+| Outcome | Meaning | User sees |
+|---|---|---|
+| non-empty `list` | rows were **really** written | `✅ Đã lưu n thiết bị` + QR |
+| `[]` | nothing written — every record was a duplicate / had no code | `⚠️ Không có dòng nào được ghi` |
+| `SheetsUnavailableError` / `SheetsWriteError` | integration off, no credentials, or the write API failed | `❌ Lưu vào Google Sheets thất bại` |
+
+Guarantees enforced by `tests/test_sheet_write_contract.py`:
+- Duplicate detection scans the **whole** sheet (not a 100-row window) and also the current batch.
+- The header is upgraded to 8 columns **in place** and is **never shrunk**.
+- `NOTE` (G) is written empty on insert and **never** touched by the `/f` edit flow (which writes A–F only).
+- `QRCODE` (H) holds `https://t.me/<bot>?start=<Mã MMTB>`, so scanning the sheet itself also works.
+- A QR is **only** issued for rows that were actually written.
+
+### QR Payload
+```
+MMTB|MÁY HÀN EHAVE, CM500|B22402081|CM-500|Xưởng AH2|A23|Đang hoạt động|12/11/2026 09:15
+https://t.me/eqparsing_bot?start=B22402081
+```
+Line 1 never needs a network; line 2 always shows the latest sheet data. Positions are normalised (`b3` → `B3`) so the label and the sheet agree.
+
+### Shared Text Normalisation (`bot/services/text_utils.py`)
+Both `app/helpers.py` (Sheet writes / `/f` lookup) and `bot/services/qr_service.py` (QR payload) compare messy OCR text, so the logic lives in **one leaf module** — it imports nothing from `app`/`bot`, which keeps `qr_service` dependency-free.
+
+It fixes two bugs that existed while the logic was duplicated:
+- **NFD input**: an NFD-encoded `"Xưởng"` (what macOS/iOS send) previously normalised to `"xuo ng"` and never matched. Now both NFC and NFD resolve to `"xuong"`.
+- **`None` input**: previously raised `TypeError`; now returns `""`.
+
+> Side effect: because NFD codes now match correctly, duplicate detection is **stricter** for records entered from Apple devices. Run `python scratch/verify_sheet_write.py --dry-run` first to review existing codes.
+
+
 
 ---
 
@@ -75,9 +112,9 @@ User: [Sends image of welding machine nameplate]
 
 Bot: 🖼️ Ảnh đã nhận! Chọn engine OCR để xử lý:
      [ 🔵 Paddle OCR ]
-     [ ✨ Gemini gemini-2.5-flash-lite ]
+     [ ✨ Gemini gemini-3.5-flash-lite ]
      [ ✨ Gemini gemini-2.5-flash ]
-     [ ✨ Gemini gemini-2.5-pro ]
+     [ ✨ Gemini gemini-3.6-flash ]
 
 User clicks: [ 🔵 Paddle OCR ]
 
@@ -130,7 +167,7 @@ Bot: ✅ Đã lưu thông tin thiết bị thành công.
   - **PaddleOCR (Baidu AI Studio Cloud API)**: Invokes Baidu's managed PaddleOCR job endpoints (`https://paddleocr.aistudio-app.com/api/v2/ocr/jobs`) running `PaddleOCR-VL-1.6` / `PaddleOCR-VL-1.5`.
     > [!NOTE]
     > This codebase does **not** run local PaddlePaddle/CUDA binaries. All PaddleOCR inference is executed remotely in the cloud via HTTP polling, meaning no local GPU or CUDA setup is needed.
-  - **Google Gemini API**: Multimodal inference via Google's `google-genai` SDK (`gemini-2.5-flash-lite`, `gemini-2.5-flash`, `gemini-2.5-pro`) with structured Pydantic schema validation (`EquipmentOCRResult`) and [tenacity](https://github.com/jd/tenacity) rate-limit retry policies. Supports up to 5 load-balanced / fallback client configurations.
+  - **Google Gemini API**: Multimodal inference via Google's `google-genai` SDK (`gemini-3.5-flash-lite`, `gemini-3.6-flash`, `gemini-3.6-flash`) with structured Pydantic schema validation (`EquipmentOCRResult`) and [tenacity](https://github.com/jd/tenacity) rate-limit retry policies. Supports up to 5 load-balanced / fallback client configurations.
 - **Image Processing**: [Pillow](https://python-pillow.org/) (`PIL`) for MIME/format validation, image downsampling via `LANCZOS` (caps maximum dimension at 1600px), and JPEG re-encoding.
 - **Data Storage & Persistence**:
   - **Google Sheets API**: Primary tabular storage managed via [gspread](https://github.com/burnash/gspread) and [google-auth](https://github.com/googleapis/google-auth-library-python) service accounts.
@@ -162,7 +199,9 @@ eqparsing/
 │   └── services/                        # Service layer
 │       ├── __init__.py                  # Services package init
 │       ├── duplicate_service.py         # Google Sheets duplicate equipment code check
-│       └── sheet_service.py             # Async wrapper for gspread row lookup and append
+│       ├── qr_service.py                # Pure QR label builder (payload, PNG, caption)
+│       ├── sheet_service.py             # Async wrapper for gspread row lookup and append
+│       └── text_utils.py                # Shared text normalisation (single source of truth)
 ├── failed-test/                         # Benchmark dataset of difficult nameplates
 │   ├── raw.json                         # Ground-truth raw OCR inputs from real factory tags
 │   └── *.jpg                            # Test photo samples
@@ -258,22 +297,23 @@ Configure your `.env` variables according to the table below:
 | Variable Name | Required? | Default | Description | Example |
 |---|---|---|---|---|
 | `TELEGRAM_BOT_TOKEN` | **Yes** (for bot) | — | API Token from `@BotFather` | `123456789:ABCdef...` |
-| `API_BASE_URL` | **Yes** (for bot) | `http://localhost:8000` | Base URL of the FastAPI OCR backend | `http://localhost:8000` |
+| `TELEGRAM_BOT_USERNAME` | **Yes** (for full QR) | — | Bot username **without `@`**; builds the QR deep link. If empty the QR still renders but has only line 1 and column H stays blank. | `CealerBot` |
+| `API_BASE_URL` | No | `http://localhost:8000` | Base URL of the FastAPI OCR backend | `http://localhost:8000` |
 | `OCR_API_URL` | No | — | Legacy fallback for `API_BASE_URL` | `http://localhost:8000/parse-text` |
-| `PADDLE_BASE_URL` | Optional* | `https://paddleocr.aistudio-app.com/api/v2/ocr/jobs` | Baidu PaddleOCR API job endpoint | `https://paddleocr.aistudio-app.com/api/v2/ocr/jobs` |
+| `PADDLE_BASE_URL` | Optional* | — | Baidu PaddleOCR API job endpoint. When empty **and** `PADDLE_API_KEY` is empty, the bot hides its "Paddle OCR" buttons entirely. | `https://paddleocr.aistudio-app.com/api/v2/ocr/jobs` |
 | `PADDLE_API_KEY` | Optional* | — | Baidu AI Studio API token | `94370032f757...` |
 | `PADDLE_API_SECRET`| No | `""` | Optional secret for Baidu API | `""` |
 | `MODEL` | No | `PaddleOCR-VL-1.6` | PaddleOCR model version | `PaddleOCR-VL-1.6` |
 | `GEMINI_API_KEY` | Optional* | — | Primary Google Gemini API key | `AIzaSy...` |
-| `GEMINI_MODEL` | No | `gemini-2.5-flash-lite` | Primary Gemini model identifier | `gemini-2.5-flash-lite` |
+| `GEMINI_MODEL` | No | `gemini-3.5-flash-lite` | Primary Gemini model identifier | `gemini-3.5-flash-lite` |
 | `GEMINI_API_KEY_2` | No | — | Secondary Gemini API key | `AIzaSy...` |
-| `GEMINI_MODEL_2` | No | `gemini-2.5-flash` | Secondary Gemini model identifier | `gemini-2.5-flash` |
+| `GEMINI_MODEL_2` | No | `gemini-3.6-flash` | Secondary Gemini model identifier | `gemini-3.6-flash` |
 | `GEMINI_API_KEY_3` | No | — | Tertiary Gemini API key | `AIzaSy...` |
-| `GEMINI_MODEL_3` | No | `gemini-2.5-pro` | Tertiary Gemini model identifier | `gemini-2.5-pro` |
+| `GEMINI_MODEL_3` | No | `gemini-3.6-flash` | Tertiary Gemini model identifier | `gemini-3.6-flash` |
 | `GEMINI_API_KEY_4` | No | — | 4th Gemini API key | `AIzaSy...` |
-| `GEMINI_MODEL_4` | No | `gemini-2.5-pro` | 4th Gemini model identifier | `gemini-2.5-pro` |
+| `GEMINI_MODEL_4` | No | `gemini-3.6-flash` | 4th Gemini model identifier | `gemini-3.6-flash` |
 | `GEMINI_API_KEY_5` | No | — | 5th Gemini API key | `AIzaSy...` |
-| `GEMINI_MODEL_5` | No | `gemini-2.5-pro` | 5th Gemini model identifier | `gemini-2.5-pro` |
+| `GEMINI_MODEL_5` | No | `gemini-3.6-flash` | 5th Gemini model identifier | `gemini-3.6-flash` |
 | `PORT` | No | `8000` | Port for FastAPI web server | `8000` |
 | `POLL_INTERVAL` | No | `0.5` | Seconds between PaddleOCR polling requests | `0.5` |
 | `MAX_WAIT_SECONDS`| No | `300` | Maximum wait seconds before polling timeout | `300` |
@@ -287,6 +327,23 @@ Configure your `.env` variables according to the table below:
 | `GOOGLE_SHEETS_DEDUP_ENABLED` | No | `true` | Enables/disables duplicate checking | `true` |
 
 *\* At least one OCR provider (`PADDLE_API_KEY` + `PADDLE_BASE_URL` OR `GEMINI_API_KEY`) must be configured.*
+
+#### Gemini key rotation
+
+Add up to 5 keys. When the key in use returns **429** (out of quota) or **403** (key rejected), the server automatically retries the request on the next configured key — the user sees nothing. A key that recovers is retried on the next request (no permanent blacklist).
+
+```env
+GEMINI_API_KEY=...        # slot 1
+GEMINI_API_KEY_2=...      # slot 2
+GEMINI_API_KEY_3=...      # slots 3-5 default to the stronger model
+```
+
+Notes:
+
+- The key you pick in the bot is tried **first**; the remaining keys are fallbacks in ascending order.
+- Non-key errors (**404** wrong model, bad image, network) are **not** retried on other keys — that would waste their quota.
+- Intermediate keys get **one attempt**; only the last key keeps the retry policy, so a fully-exhausted setup fails fast instead of sleeping ~14 s per key.
+- Check which slots are filled with `python scratch/check_env.py`.
 
 ### 5. First-run model notes
 Because both PaddleOCR and Gemini operate via cloud endpoints, **no large model weights are downloaded to your local disk on startup**. First startup is instantaneous.
@@ -495,6 +552,10 @@ Industrial nameplates often feature challenging layouts: QR codes splitting text
 | `/l [vị_trí]` | `set_location_cmd` | Quick-sets default column grid location (e.g. `/l B16`). If run without arguments, prompts for text. |
 | `/f [mã_mmtb]` | `find_mmtb_cmd` | Searches Google Sheets for an existing machine code, displays current data, and offers field-by-field in-place editing. |
 | `/n` | `new_manual_cmd` | Initiates manual equipment addition without a photo. Supports skipping unlabelled tags (`CHƯA CÓ MÃ`). |
+| `/qr [mã_mmtb]` | `qr_cmd` | Re-issues the QR label for an existing machine (looked up live from Google Sheets). |
+| `/start <mã_mmtb>` | `start` → `_handle_start_deeplink` | Deep-link entry point used by QR scans: shows the live sheet card plus **Sửa thiết bị này** / **Gửi lại mã QR** buttons. |
+| `qr_edit:<code>` | `handle_qr_callback` | From a scanned label: seeds the conversation and enters the shared `/f` field-edit loop. |
+| `qr_again:<code>` | `handle_qr_callback` | From a scanned label: re-sends the QR image. |
 | `📷 Đọc 1 hình` | `handle_main_menu_single` | Switches bot into single-image OCR mode. |
 | `📚 Đọc nhiều hình`| `handle_enter_multi_image` | Switches bot into multi-image queue mode. |
 | `▶️ Tiến hành đọc` | `handle_multi_proceed` | Validates collected photo queue and opens OCR engine picker for concurrent batch execution. |
@@ -507,6 +568,19 @@ Industrial nameplates often feature challenging layouts: QR codes splitting text
 ## 12. Configuration Reference
 
 Beyond `.env` variables, the following project files control application behavior:
+
+### QR Code Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `TELEGRAM_BOT_USERNAME` | *(empty)* | Bot username **without `@`**. Required for the deep link (line 2) and the `QRCODE` column. When empty the bot resolves it once via `get_me()` and caches it in `bot_data`. |
+| `QR_ENABLED` | `true` | Master switch. `false` = keep saving data, send no QR photos. |
+| `QR_BOX_SIZE` | `8` | Module size in px. `8` is readable at ~4 cm print; `10` for A5 labels. Auto-raised to `10` for payloads > 900 chars. |
+| `QR_BORDER` | `2` | Quiet zone in modules (`4` is the QR spec; `2` saves space on small labels). |
+| `QR_ERROR_CORRECTION` | `M` | `L`/`M`/`Q`/`H` (~7/15/25/30 % recovery). Use `Q`/`H` for small or dirty labels. |
+| `QR_TZ` | `Asia/Ho_Chi_Minh` | Timezone for the timestamp encoded inside the payload. Falls back to local time if the tz database is missing. |
+
+> **Note:** only `qrcode[pil]` is added to `requirements.txt`. Pillow is already a dependency, and `qrcode` is **lazily imported**, so a host missing the package still starts — it just produces no QR.
 
 ### `app/config/factory_structure.py`
 Defines the enterprise structural hierarchy of factories and constituent workshops:
@@ -563,6 +637,40 @@ The repository includes several purpose-built diagnostic tools:
   python scratch/benchmark_ocr.py
   ```
   Benchmarks latency and accuracy across all images in the `images/` folder.
+- **Export QR Labels for Every Existing Row** (read-only, never writes to the sheet):
+  ```bash
+  python scratch/backfill_qr.py --out scratch/qr_out
+  python scratch/backfill_qr.py --limit 20 --force
+  ```
+  Renders one PNG per equipment code so labels can be printed and stuck on machines.
+- **Verify the Sheets Write Contract Against the Real Sheet**:
+  ```bash
+  python scratch/verify_sheet_write.py --dry-run   # read-only: header + dedup coverage
+  python scratch/verify_sheet_write.py             # writes 1 test row, then deletes it
+  ```
+- **Pre-flight Check for `.env`** (run this first — nothing is written or sent):
+  ```bash
+  python scratch/check_env.py
+  ```
+  Verifies required variables, that the Telegram token is live (via `getMe`) and matches `TELEGRAM_BOT_USERNAME`, that the credentials file is a valid Service Account key, **and that the service account can actually open the target spreadsheet** — the step that causes most `SheetsUnavailableError` reports.
+- **Stop Everything and Start Fresh** — stops the API server **and** all bots:
+  ```bash
+  python scratch/kill_bots.py                    # dry run: list what would be stopped
+  python scratch/kill_bots.py --kill             # stop bot + API, frees port 8000
+  python scratch/kill_bots.py --kill --bots-only # stop bots only, keep the API running
+  ```
+  Also detects a stale process still holding port 8000 even if its command line
+  does not match. Use `--bots-only` to fix `409 Conflict` without dropping the API.
+- **Show Running Processes** (read-only — lists the OCR API, bot, port 8000 and open terminals):
+  ```bat
+  show_running.bat
+  ```
+- **Stop Duplicate Bot Instances** (fixes `409 Conflict`):
+  ```bash
+  python scratch/kill_bots.py           # list candidates
+  python scratch/kill_bots.py --kill    # terminate them
+  ```
+
 
 ---
 

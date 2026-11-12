@@ -2,7 +2,6 @@ import os
 import re
 import io
 import json
-import unicodedata
 
 import time
 import asyncio
@@ -49,6 +48,16 @@ from app.schemas import OCRResult
 from app.paddle_transformer import transform_paddleocr_result
 from app.http_client import get_http_client
 
+# Single source of truth for text normalisation (shared with bot/services/qr_service).
+from bot.services.text_utils import (
+    DEDUP_EXEMPT,
+    is_dedup_exempt,
+    normalize as _normalize,
+    normalize_position,
+)
+
+
+
 # --- PaddleOCR Validation Limits ---
 PADDLE_MAX_FILE_SIZE = 20 * 1024 * 1024  # 20MB limit
 PADDLE_ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".pdf"}
@@ -58,6 +67,58 @@ PADDLE_ALLOWED_MIME_TYPES = {"image/png", "image/jpeg", "application/pdf"}
 GEMINI_MAX_FILE_SIZE = 5 * 1024 * 1024  # 5MB limit
 GEMINI_ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 GEMINI_ALLOWED_MIME_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Google Sheets write outcomes
+#
+# The functions below distinguish THREE outcomes, and every caller must handle
+# all three. Conflating them is what produced the historical "✅ saved" lie
+# (bot reported success while the sheet was unchanged).
+#
+#   • list of inserted ids (non-empty) -> rows were really written
+#   • []                               -> ONLY "nothing to write" (duplicate/empty)
+#   • raise SheetsUnavailableError      -> integration off / client not authorized
+#   • raise SheetsWriteError            -> the write API itself failed
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class SheetsUnavailableError(RuntimeError):
+    """Google Sheets integration is disabled or the client could not be authorized."""
+
+
+class SheetsWriteError(RuntimeError):
+    """The Google Sheets write API call failed at runtime."""
+
+
+#: Column layout of the inventory sheet (A..H).
+SHEET_HEADERS_FULL: List[str] = [
+    "TÊN MMTB",   # A
+    "Mã MMTB",    # B
+    "MODEL",      # C
+    "XƯỞNG",      # D
+    "VỊ TRÍ",     # E
+    "TRẠNG THÁI", # F
+    "NOTE",       # G — operator-maintained, never overwritten by the bot
+    "QRCODE",     # H — Telegram deep link for this asset
+]
+
+#: Column index of the unique asset code (0-based).
+MMTB_COL_IDX = 1
+#: Column index of the operator NOTE (0-based).
+NOTE_COL_IDX = 6
+#: Column index of the QRCODE deep link (0-based).
+QR_COL_IDX = 7
+#: Number of columns written on INSERT (all of them).
+SHEET_COLUMN_COUNT = len(SHEET_HEADERS_FULL)
+#: Number of columns the bot is allowed to overwrite on an in-place UPDATE.
+#: NOTE (G) and QRCODE (H) belong to the operator / other tooling.
+SHEET_UPDATE_COLUMN_COUNT = 6
+
+#: Sentinel codes that legitimately repeat (machine has no tag yet).
+#: Defined once in ``bot.services.text_utils`` and re-exported here; use
+#: :func:`is_dedup_exempt` rather than comparing against this set directly.
+
+
 
 # Initialize Gemini Clients if API keys are present
 client: Optional[genai.Client] = None
@@ -216,6 +277,28 @@ def optimize_image_bytes(file_bytes: bytes, max_dim: int = IMAGE_MAX_DIMENSION, 
 
 async def submit_ocr_job(filename: str, file_bytes: bytes, content_type: str) -> str:
     """Uploads file bytes directly to the Paddle OCR API in memory using shared HTTP client."""
+    # Guard before the request: an unset PADDLE_BASE_URL used to reach httpx as ""
+    # and surface as the cryptic "Request URL is missing an 'http://' or 'https://'
+    # protocol". Fail with an actionable message instead.
+    if not PADDLE_BASE_URL:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "PaddleOCR is not configured (PADDLE_BASE_URL is empty). "
+                "Set PADDLE_BASE_URL and PADDLE_API_KEY in .env, "
+                "or use /parse-text-gemini instead."
+            )
+        )
+    if not PADDLE_API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "PaddleOCR is not configured (PADDLE_API_KEY is empty). "
+                "Set PADDLE_BASE_URL and PADDLE_API_KEY in .env, "
+                "or use /parse-text-gemini instead."
+            )
+        )
+
     headers = {
         "Authorization": f"bearer {PADDLE_API_KEY}"
     }
@@ -479,36 +562,15 @@ def is_rate_limit_error(exception: Exception) -> bool:
     return False
 
 
-@retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=2, max=10),
-    retry=retry_if_exception(is_rate_limit_error),
-    reraise=True
-)
-def call_gemini_ocr(image: Image.Image, model_index: int = 1) -> genai.types.GenerateContentResponse:
-    """Synchronous Gemini model call. Wrapped in tenacity retry policy."""
-    selected_client = client
-    selected_model = GEMINI_MODEL
+def _generate_ocr_once(selected_client: genai.Client, selected_model: str, image: Image.Image) -> genai.types.GenerateContentResponse:
+    """Single structured-OCR call against one already-selected client/model.
 
-    if model_index == 2:
-        selected_client = client2
-        selected_model = GEMINI_MODEL_2
-    elif model_index == 3:
-        selected_client = client3
-        selected_model = GEMINI_MODEL_3
-    elif model_index == 4:
-        selected_client = client4
-        selected_model = GEMINI_MODEL_4
-    elif model_index == 5:
-        selected_client = client5
-        selected_model = GEMINI_MODEL_5
-
-    if not selected_client:
-        logger.error(f"Attempted to call Gemini OCR but client {model_index} is not initialized.")
-        raise RuntimeError(f"Gemini Client {model_index} is not initialized due to missing API key.")
-
+    Deliberately *not* wrapped in the 429 retry policy: a 429 usually means this
+    particular key is out of quota, so the caller rotates to another key
+    immediately instead of sleeping ~14s retrying a key that will keep failing.
+    """
     logger.info(f"Executing Gemini {selected_model} structured OCR request...")
-    response = selected_client.models.generate_content(
+    return selected_client.models.generate_content(
         model=selected_model,
         contents=[
             image,
@@ -522,7 +584,107 @@ def call_gemini_ocr(image: Image.Image, model_index: int = 1) -> genai.types.Gen
             "response_schema": EquipmentOCRResult,
         }
     )
-    return response
+
+
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=1, min=2, max=10),
+    retry=retry_if_exception(is_rate_limit_error),
+    reraise=True
+)
+def _generate_ocr_with(selected_client: genai.Client, selected_model: str, image: Image.Image) -> genai.types.GenerateContentResponse:
+    """Single-key call *with* retries — used only when no other key remains."""
+    return _generate_ocr_once(selected_client, selected_model, image)
+
+
+def _client_slot(model_index: int):
+    """Maps a 1-based model_index to (client, model) or (None, model) when unset."""
+    slots = {
+        1: (client, GEMINI_MODEL),
+        2: (client2, GEMINI_MODEL_2),
+        3: (client3, GEMINI_MODEL_3),
+        4: (client4, GEMINI_MODEL_4),
+        5: (client5, GEMINI_MODEL_5),
+    }
+    return slots.get(model_index, (client, GEMINI_MODEL))
+
+
+def call_gemini_ocr(image: Image.Image, model_index: int = 1) -> genai.types.GenerateContentResponse:
+    """Synchronous Gemini model call. Wrapped in tenacity retry policy."""
+    selected_client, selected_model = _client_slot(model_index)
+
+    if not selected_client:
+        logger.error(f"Attempted to call Gemini OCR but client {model_index} is not initialized.")
+        raise RuntimeError(f"Gemini Client {model_index} is not initialized due to missing API key.")
+
+    return _generate_ocr_with(selected_client, selected_model, image)
+
+
+def is_key_exhausted(exception: Exception) -> bool:
+    """True when the failure means *this key* is used up, so another key may work.
+
+    Covers 429 (quota / rate limit) and 403 (key disabled, leaked, or the project
+    is not allowed). Anything else — a 404 model error, a bad image, a network
+    fault — is not key-specific, so rotating would just waste the other keys.
+    """
+    if not isinstance(exception, APIError):
+        return False
+    if exception.code == 429 or exception.status == "RESOURCE_EXHAUSTED":
+        return True
+    return exception.code == 403
+
+
+def active_gemini_slots() -> List[int]:
+    """1-based indexes of the Gemini keys that are actually configured."""
+    return [i for i in (1, 2, 3, 4, 5) if _client_slot(i)[0] is not None]
+
+
+def call_gemini_ocr_rotating(image: Image.Image, preferred_index: int = 1) -> tuple[genai.types.GenerateContentResponse, int]:
+    """OCR with automatic failover across every configured key.
+
+    Tries ``preferred_index`` first (so the model the user tapped is honoured),
+    then every other configured key in order. Returns the response plus the
+    1-based index of the key that actually produced it.
+
+    Raises the last error if every key fails, so the caller still sees why.
+    """
+    order = active_gemini_slots()
+    if not order:
+        raise RuntimeError("No Gemini API keys are configured. Set GEMINI_API_KEY in .env.")
+
+    # Honour the user's pick, then fall back to the rest in ascending order.
+    if preferred_index in order:
+        order.remove(preferred_index)
+        order.insert(0, preferred_index)
+
+    last_error: Optional[Exception] = None
+    for position, slot in enumerate(order):
+        slot_client, slot_model = _client_slot(slot)
+        is_last_key = position == len(order) - 1
+        try:
+            # Intermediate keys get one attempt only: a 429 means "out of
+            # quota", so move on rather than sleeping on a doomed retry.
+            # The final key keeps the retry policy, since there is nothing
+            # left to rotate to and a transient blip may still clear.
+            if is_last_key:
+                response = _generate_ocr_with(slot_client, slot_model, image)
+            else:
+                response = _generate_ocr_once(slot_client, slot_model, image)
+            if slot != preferred_index:
+                logger.warning(
+                    f"Gemini key {preferred_index} unavailable; succeeded with key {slot} ({slot_model})."
+                )
+            return response, slot
+        except Exception as exc:
+            if is_key_exhausted(exc) and not is_last_key:
+                logger.warning(
+                    f"Gemini key {slot} ({slot_model}) exhausted or forbidden "
+                    f"(code={getattr(exc, 'code', '?')}). Trying next key..."
+                )
+                last_error = exc
+                continue
+            # Either not a key problem, or every key has now been tried.
+            raise
 
 
 async def check_gemini_connectivity() -> bool:
@@ -603,16 +765,59 @@ def get_target_worksheet(spreadsheet: gspread.Spreadsheet) -> gspread.Worksheet:
 
 # ── Google Sheets Normalization Maps ─────────────────────────────────────────
 KEY_MAPPING = {
-    "Mã MMTB": ["mã mmtb", "mã máy", "ma mmtb", "ma may", "má"],
-    "Model": ["model", "mô hình"],
-    "Xưởng": ["xưởng", "xương", "xuong"],
-    "Vị trí": ["vị trí", "vị tri", "vi tri", "vị tri"],
+    "Mã MMTB": ["mã mmtb", "mã máy", "ma mmtb", "ma may", "má", "mammtb"],
+    "Model": ["model", "mô hình", "mo hinh"],
+    "Xưởng": ["xưởng", "xương", "xuong", "px", "phân xưởng", "phan xuong", "nhà máy"],
+    "Vị trí": ["vị trí", "vị tri", "vi tri", "vị tri", "vitri", "tri", "v tri"],
+    "status": ["status", "trạng thái", "trang thai"],
+    "NOTE": ["note", "ghi chú", "ghi chu"],
 }
 
 
-def _normalize(s: str) -> str:
-    """Strips diacritics and lowercases for fuzzy key matching."""
-    return unicodedata.normalize("NFD", s).encode("ascii", "ignore").decode().lower().strip()
+
+# ``_normalize`` / ``normalize_position`` are imported from ``bot.services.text_utils``
+# at the top of this module so the bot and the sheet writer share one implementation.
+
+
+def _col_letter(index: int) -> str:
+    """Convert a 0-based column index to its A1 letter (0 -> 'A', 25 -> 'Z', 26 -> 'AA')."""
+    if index < 0:
+        raise ValueError(f"Column index must be >= 0, got {index}")
+    letters = ""
+    current = index
+    while True:
+        letters = chr(ord("A") + current % 26) + letters
+        current = current // 26 - 1
+        if current < 0:
+            return letters
+
+
+def _cell(row: List[str], index: int) -> str:
+    """Safely read a cell from a possibly ragged row returned by ``get_all_values()``.
+
+    Google returns short rows for trailing empty cells, so ``row[7]`` raises
+    ``IndexError`` unless guarded.
+    """
+    if index < 0 or index >= len(row):
+        return ""
+    value = row[index]
+    return "" if value is None else str(value).strip()
+
+
+def build_qr_lookup_url(code: str) -> str:
+    """Value written to the ``QRCODE`` column: a Telegram deep link for the asset.
+
+    Text (not an image) keeps the sheet independent of any local uptime: scanning
+    the cell opens the bot, which fetches the *live* row from the sheet.
+    Returns ``""`` when the bot username or the code is unknown.
+    """
+    username = os.getenv("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@")
+    code = (code or "").strip()
+    if not username or not code or is_dedup_exempt(code):
+        return ""
+    return f"https://t.me/{username}?start={code}"
+
+
 
 
 def get_standardized_value(key_value_dict: Dict[str, str], standard_key: str) -> str:
@@ -645,10 +850,31 @@ def get_standardized_value(key_value_dict: Dict[str, str], standard_key: str) ->
 
 
 def extract_row_data(kv: Dict[str, str]) -> List[str]:
-    """Robustly standardizes key-value mappings for Google Sheets columns."""
+    """Standardise a key-value mapping into the 8 sheet columns (A..H).
+
+    Layout: ``[TÊN MMTB, Mã MMTB, MODEL, XƯỞNG, VỊ TRÍ, TRẠNG THÁI, NOTE, QRCODE]``
+
+    * ``NOTE`` (G) is written empty on insert — it is operator-maintained.
+    * ``QRCODE`` (H) holds the Telegram deep link for the asset.
+    """
+    row = extract_row_data_for_update(kv)
+    if not row:
+        return [""] * SHEET_COLUMN_COUNT
+
+    note = get_standardized_value(kv, "NOTE") if kv else ""
+    code = row[MMTB_COL_IDX]
+    return row + [note, build_qr_lookup_url(code)]
+
+
+def extract_row_data_for_update(kv: Dict[str, str]) -> List[str]:
+    """Standardise a key-value mapping into the 6 bot-owned columns (A..F).
+
+    Used by the ``/f`` in-place edit flow so that operator data living in
+    ``NOTE`` (G) and ``QRCODE`` (H) is never overwritten.
+    """
     if not kv:
-        return ["", "", "", "", "", ""]
-        
+        return [""] * SHEET_UPDATE_COLUMN_COUNT
+
     # Extract machine name using robust standard fallbacks
     machine_name = ""
     for k in ["machine_name", "TÊN MMTB", "tên mmtb", "tên thiết bị", "machine name"]:
@@ -669,8 +895,13 @@ def extract_row_data(kv: Dict[str, str]) -> List[str]:
     ma_mmtb = get_standardized_value(kv, "Mã MMTB")
     model = get_standardized_value(kv, "Model")
     xuong = get_standardized_value(kv, "Xưởng")
-    vi_tri = get_standardized_value(kv, "Vị trí")
-    status_val = kv.get("status", "")
+    # Normalise the column coordinate (the sheet mixes "A23" and "b3") so what
+    # we store and what we encode into the QR always agree.
+    vi_tri = normalize_position(get_standardized_value(kv, "Vị trí"))
+
+    # Status is stored under the plain "status" key by the bot, but OCR may
+    # return a Vietnamese label instead, so resolve it with the same pipeline.
+    status_val = get_standardized_value(kv, "status")
 
     # If Model is empty but is written in the machine name, extract it
     if not model and machine_name and "model" in machine_name.lower():
@@ -681,6 +912,47 @@ def extract_row_data(kv: Dict[str, str]) -> List[str]:
             model = re.sub(r'^[:：\-=\s]+', '', model).strip()
 
     return [machine_name, ma_mmtb, model, xuong, vi_tri, status_val]
+
+
+
+def ensure_sheet_header(worksheet, source: str = "UNKNOWN") -> List[List[str]]:
+    """Read all values and guarantee an 8-column header row.
+
+    The upgrade is **in-place and never shrinks**: a legacy 6-column sheet gains
+    ``NOTE``/``QRCODE`` on its first write and keeps working immediately.
+
+    Returns the full value matrix (header first).
+    """
+    existing = worksheet.get_all_values()
+
+    if not existing or not "".join(existing[0]).strip():
+        logger.info(f"[{source}] Sheet is empty — writing {SHEET_COLUMN_COUNT}-column header.")
+        try:
+            worksheet.add_cols(SHEET_COLUMN_COUNT)
+        except Exception as exc:
+            logger.debug(f"[{source}] add_cols() skipped: {exc}")
+        worksheet.update(
+            range_name=f"A1:{_col_letter(SHEET_COLUMN_COUNT - 1)}1",
+            values=[SHEET_HEADERS_FULL],
+        )
+        return [list(SHEET_HEADERS_FULL)]
+
+    if len(existing[0]) < SHEET_COLUMN_COUNT:
+        logger.info(
+            f"[{source}] Upgrading header from {len(existing[0])} to "
+            f"{SHEET_COLUMN_COUNT} columns."
+        )
+        try:
+            worksheet.add_cols(SHEET_COLUMN_COUNT - len(existing[0]))
+        except Exception as exc:
+            logger.debug(f"[{source}] add_cols() skipped: {exc}")
+        worksheet.update(
+            range_name=f"A1:{_col_letter(SHEET_COLUMN_COUNT - 1)}1",
+            values=[SHEET_HEADERS_FULL],
+        )
+        existing[0] = list(SHEET_HEADERS_FULL)
+
+    return existing
 
 
 def append_results_to_sheet_sync(
@@ -697,79 +969,76 @@ def append_results_to_sheet_sync(
         force:    If True, bypasses sheet-level duplication validation check.
 
     Returns:
-        List of Mã MMTB values that were actually inserted
-        (skipped duplicates are excluded).
+        List of Mã MMTB values that were **really** inserted.
+
+    Raises:
+        SheetsUnavailableError: integration disabled / client not authorized.
+        SheetsWriteError:       the Sheets API call failed.
+
+    An empty list therefore means **exactly one thing**: nothing was written
+    because every record was a duplicate or had no usable code. Callers must
+    never report success for ``[]``, and must never catch-and-ignore the
+    exceptions above.
     """
     # ── Guard: sheets integration must be enabled ──────────────────────────
     if not GOOGLE_SHEETS_ENABLED:
-        logger.warning(
-            f"[{source}] Google Sheets integration is disabled. Save skipped."
+        raise SheetsUnavailableError(
+            "Google Sheets integration is disabled (no credentials configured)."
         )
-        return []
 
     client = get_gspread_client()
     if not client:
-        logger.warning(
-            f"[{source}] gspread client unavailable. Save skipped."
-        )
-        return []
+        raise SheetsUnavailableError("Failed to initialize or authorize the Google Sheets client.")
 
     inserted_ids: List[str] = []
+    skipped_duplicates: List[str] = []
 
     try:
         logger.info(f"[{source}] Opening Google Sheet: '{GOOGLE_SHEETS_NAME}'...")
         spreadsheet = client.open(GOOGLE_SHEETS_NAME)
-        worksheet   = get_target_worksheet(spreadsheet)
+        worksheet = get_target_worksheet(spreadsheet)
 
-        # ── Ensure header row exists ───────────────────────────────────────
-        existing = worksheet.get_all_values()
-        if not existing:
-            headers = ["TÊN MMTB", "Mã MMTB", "MODEL", "XƯỞNG", "VỊ TRÍ", "TRẠNG THÁI"]
-            logger.info(f"[{source}] Sheet is empty — writing headers.")
-            worksheet.append_row(headers)
-            existing = [headers]
+        existing = ensure_sheet_header(worksheet, source)
 
-        # ── Build set of existing Mã MMTB values (col index 1, 0-based) ───
-        # Scan up to the last 100 data rows to catch recent duplicates.
-        DEDUP_WINDOW = 100
-        data_rows  = existing[1:]          # skip header
-        recent_rows = data_rows[-DEDUP_WINDOW:] if len(data_rows) > DEDUP_WINDOW else data_rows
+        # ── Build the set of existing Mã MMTB values over the WHOLE sheet ──
+        # A windowed scan (e.g. last 100 rows) silently misses codes at the top
+        # of a long sheet, which lets real duplicates through.
         existing_ma_mmtb = {
-            row[1].strip().lower()
-            for row in recent_rows
-            if len(row) > 1 and row[1].strip()
+            _cell(row, MMTB_COL_IDX).lower()
+            for row in existing[1:]
+            if _cell(row, MMTB_COL_IDX)
         }
         logger.debug(
-            f"[{source}] Dedup window contains {len(existing_ma_mmtb)} unique Mã MMTB values."
+            f"[{source}] Dedup set contains {len(existing_ma_mmtb)} unique Mã MMTB values."
         )
 
-        # Sentinel values that can appear multiple times (no real code assigned yet)
-        DEDUP_EXEMPT = {"chưa có mã", "chua co ma"}
-
-        # ── Filter out duplicates and build insert batch ───────────────────
-        rows_to_insert = []
+        # ── Filter out duplicates and build the insert batch ───────────────
+        rows_to_insert: List[List[str]] = []
         for result in results:
-            row     = extract_row_data(result.key_value)
-            ma_mmtb = row[1].strip().lower() if len(row) > 1 else ""
+            row = extract_row_data(result.key_value)
+            code = _cell(row, MMTB_COL_IDX)
+            key = code.lower()
+            is_real_code = bool(key) and not is_dedup_exempt(code)
 
             if GOOGLE_SHEETS_DEDUP_ENABLED and not force:
-                if ma_mmtb and ma_mmtb not in DEDUP_EXEMPT and ma_mmtb in existing_ma_mmtb:
+                if is_real_code and key in existing_ma_mmtb:
                     logger.warning(
-                        f"[{source}] DUPLICATE SKIPPED — Mã MMTB '{row[1]}' "
-                        f"already exists in the last {DEDUP_WINDOW} rows."
+                        f"[{source}] DUPLICATE SKIPPED — Mã MMTB '{code}' already exists."
                     )
+                    skipped_duplicates.append(code)
                     continue
-                # Only track real codes in the dedup set (not sentinel values)
-                if ma_mmtb and ma_mmtb not in DEDUP_EXEMPT:
-                    existing_ma_mmtb.add(ma_mmtb)  # guard within same batch
+                if is_real_code:
+                    # Guards against duplicates *within the same batch*.
+                    existing_ma_mmtb.add(key)
             else:
-                logger.debug(f"[{source}] Dedup disabled or forced — skipping duplicate check for '{row[1]}'.")
+                logger.debug(
+                    f"[{source}] Dedup disabled or forced — skipping check for '{code}'."
+                )
 
             rows_to_insert.append(row)
-            if ma_mmtb:
-                inserted_ids.append(row[1])
+            inserted_ids.append(code)
 
-        # ── Batch append ───────────────────────────────────────────────────
+        # ── Batch append (single request) ───────────────────────────────────
         if rows_to_insert:
             logger.info(
                 f"[{source}] Appending {len(rows_to_insert)} row(s) "
@@ -778,16 +1047,22 @@ def append_results_to_sheet_sync(
             worksheet.append_rows(rows_to_insert)
             logger.info(
                 f"[{source}] Successfully saved {len(rows_to_insert)} row(s): "
-                f"{[r[1] for r in rows_to_insert]}"
+                f"{[r[MMTB_COL_IDX] for r in rows_to_insert]}"
             )
         else:
-            logger.info(f"[{source}] No new rows to insert (all duplicates skipped).")
+            logger.warning(
+                f"[{source}] No rows written — every record was a duplicate or had no code "
+                f"({len(skipped_duplicates)} duplicate(s))."
+            )
 
+    except (SheetsUnavailableError, SheetsWriteError):
+        raise
     except Exception as exc:
         logger.error(
             f"[{source}] Error appending to '{GOOGLE_SHEETS_NAME}': {exc}",
             exc_info=True,
         )
+        raise SheetsWriteError(f"Failed to write to '{GOOGLE_SHEETS_NAME}': {exc}") from exc
 
     return inserted_ids
 
@@ -802,13 +1077,12 @@ async def append_results_to_sheet(
     NOTE: This function is intentionally NOT called by any route handler.
     It exists only for external callers (e.g. the Telegram bot) that need
     an async interface. Routes must NEVER call this directly.
+
+    Propagates ``SheetsUnavailableError`` / ``SheetsWriteError`` so callers can
+    tell "nothing to write" (``[]``) from "the write failed" (exception).
     """
-    if not GOOGLE_SHEETS_ENABLED:
-        logger.debug(
-            f"[{source}] Google Sheets integration disabled. Async dispatch skipped."
-        )
-        return []
     return await asyncio.to_thread(append_results_to_sheet_sync, results, source, force)
+
 
 
 
@@ -839,9 +1113,6 @@ def lookup_row_by_mmtb_sync(mmtb_code: str) -> Optional[dict]:
 
         norm_search = _normalize(mmtb_code)
 
-        # Column index for Mã MMTB is 1 (second column) per sheet convention
-        MMTB_COL_IDX = 1
-
         # Canonical mapping: sheet column index → internal kv key
         col_to_key = {
             0: "machine_name",
@@ -850,20 +1121,21 @@ def lookup_row_by_mmtb_sync(mmtb_code: str) -> Optional[dict]:
             3: "Xưởng",
             4: "Vị trí",
             5: "status",
+            6: "note",
+            7: "qrcode",
         }
 
         for row_num, row in enumerate(all_values[1:], start=2):  # skip header row
-            if len(row) > MMTB_COL_IDX:
-                cell_val = row[MMTB_COL_IDX].strip()
-                if _normalize(cell_val) == norm_search:
-                    kv = {}
-                    for col_idx, val in enumerate(row):
-                        key = col_to_key.get(col_idx, f"col_{col_idx}")
-                        kv[key] = val.strip()
-                    logger.info(
-                        f"[lookup_row_by_mmtb] Found '{mmtb_code}' at row {row_num}."
-                    )
-                    return {"row_index": row_num, "kv": kv}
+            cell_val = _cell(row, MMTB_COL_IDX)
+            if cell_val and _normalize(cell_val) == norm_search:
+                kv = {}
+                for col_idx in range(max(len(row), len(col_to_key))):
+                    key = col_to_key.get(col_idx, f"col_{col_idx}")
+                    kv[key] = _cell(row, col_idx)
+                logger.info(
+                    f"[lookup_row_by_mmtb] Found '{mmtb_code}' at row {row_num}."
+                )
+                return {"row_index": row_num, "kv": kv}
 
         logger.info(f"[lookup_row_by_mmtb] '{mmtb_code}' not found in sheet.")
         return None
@@ -888,6 +1160,10 @@ def update_row_in_sheet_sync(
 
     Returns:
         True on success, False on error or when sheets are disabled.
+
+    IMPORTANT: only the bot-owned columns (A..F) are written. ``NOTE`` (G) and
+    ``QRCODE`` (H) hold operator data and must survive an edit, so they are
+    never included in the update range.
     """
     if not GOOGLE_SHEETS_ENABLED:
         logger.warning(f"[{source}] Google Sheets disabled. Update skipped.")
@@ -901,13 +1177,14 @@ def update_row_in_sheet_sync(
         spreadsheet = gsclient.open(GOOGLE_SHEETS_NAME)
         worksheet   = get_target_worksheet(spreadsheet)
 
-        num_cols  = len(row_data)
-        col_end   = chr(ord('A') + num_cols - 1)          # e.g. 6 cols → 'F'
+        # Never touch columns beyond the bot-owned range.
+        payload = list(row_data)[:SHEET_UPDATE_COLUMN_COUNT]
+        col_end = _col_letter(len(payload) - 1)
         cell_range = f"A{row_index}:{col_end}{row_index}"
 
-        worksheet.update(cell_range, [row_data])
+        worksheet.update(cell_range, [payload])
         logger.info(
-            f"[{source}] Row {row_index} updated successfully → {row_data}"
+            f"[{source}] Row {row_index} updated successfully → {payload}"
         )
         return True
 
@@ -916,3 +1193,4 @@ def update_row_in_sheet_sync(
             f"[{source}] Error updating row {row_index}: {exc}", exc_info=True
         )
         return False
+

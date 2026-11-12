@@ -21,7 +21,15 @@ from telegram.ext import (
 
 from bot.services.sheet_service import SheetService
 from bot.services.duplicate_service import DuplicateService
+from bot.services import qr_service
+from app.helpers import (
+    extract_row_data_for_update,
+    SheetsUnavailableError,
+    SheetsWriteError,
+)
 from app.schemas import OCRResult
+from telegram.error import Conflict, NetworkError, TelegramError
+
 
 sheet_service = SheetService()
 duplicate_service = DuplicateService(sheet_service=sheet_service)
@@ -48,11 +56,11 @@ load_dotenv()
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite").strip()
-GEMINI_MODEL_2 = os.getenv("GEMINI_MODEL_2", "gemini-2.5-flash").strip()
-GEMINI_MODEL_3 = os.getenv("GEMINI_MODEL_3", "gemini-2.5-pro").strip()
-GEMINI_MODEL_4 = os.getenv("GEMINI_MODEL_4", "gemini-2.5-pro").strip()
-GEMINI_MODEL_5 = os.getenv("GEMINI_MODEL_5", "gemini-2.5-pro").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_MODEL_2 = os.getenv("GEMINI_MODEL_2", "gemini-3.6-flash").strip()
+GEMINI_MODEL_3 = os.getenv("GEMINI_MODEL_3", "gemini-3.6-flash").strip()
+GEMINI_MODEL_4 = os.getenv("GEMINI_MODEL_4", "gemini-3.6-flash").strip()
+GEMINI_MODEL_5 = os.getenv("GEMINI_MODEL_5", "gemini-3.6-flash").strip()
 
 # Build API base URL.
 # Priority: API_BASE_URL > OCR_API_URL (legacy, path stripped automatically)
@@ -67,6 +75,14 @@ if not API_BASE_URL:
 
 PADDLE_ENDPOINT = f"{API_BASE_URL}/parse-text"
 GEMINI_ENDPOINT = f"{API_BASE_URL}/parse-text-gemini"
+
+# PaddleOCR buttons are only offered when the backend actually has Paddle
+# credentials. Without them /parse-text can only answer 503, so showing the
+# button just wastes a tap. Set PADDLE_BASE_URL + PADDLE_API_KEY to re-enable.
+PADDLE_ENABLED = bool(
+    os.getenv("PADDLE_BASE_URL", os.getenv("JOB_URL", "")).strip()
+    and os.getenv("PADDLE_API_KEY", os.getenv("TOKEN", "")).strip()
+)
 
 # ─────────────────────────────────────────────
 # Conversation States
@@ -620,15 +636,148 @@ async def cancel_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 
+# ═════════════════════════════════════════════
+# QR deep-link handling — /start <Mã MMTB>
+#
+# A scan of the printed label opens:
+#     https://t.me/<bot>?start=B22402081
+# Telegram delivers "B22402081" as context.args[0]. We then show the LIVE row
+# from Google Sheets and offer the same buttons as the /f flow.
+# ═════════════════════════════════════════════
+async def _handle_start_deeplink(update: Update, context: ContextTypes.DEFAULT_TYPE, code: str):
+    """Show the live sheet record for a code scanned from a QR label."""
+    context.user_data["bot_state"] = BotState.NORMAL
+    message = update.message
+
+    try:
+        record = await sheet_service.lookup_row_by_mmtb_raise_errors(code)
+    except SheetsUnavailableError as exc:
+        await message.reply_text(
+            "⚠️ <b>Chưa cấu hình Google Sheets</b>\n\n"
+            f"<code>{html.escape(str(exc))}</code>",
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+    except Exception as exc:
+        logging.exception("[QR DEEPLINK] Lookup failed")
+        await message.reply_text(
+            "⚠️ <b>Không truy vấn được Google Sheets</b>\n\n"
+            f"<code>{html.escape(str(exc))}</code>\n\nVui lòng thử lại sau.",
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    if not record:
+        await message.reply_text(
+            f"🔍 Không tìm thấy thiết bị <code>{html.escape(code)}</code> trong Google Sheets.\n\n"
+            "Gửi ảnh để thêm thiết bị mới, hoặc dùng <code>/f &lt;mã&gt;</code> để tìm gần đúng.",
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    kv = record["kv"]
+    row_index = record["row_index"]
+
+    await message.reply_text(
+        _build_equipment_card_text(kv, row_index),
+        parse_mode="HTML",
+        reply_markup=_build_equipment_card_buttons(code),
+    )
+
+    # Refresh the QR too: the label on the machine may be outdated.
+    await _send_equipment_qr(context, message.chat_id, kv)
+    return ConversationHandler.END
+
+
+def _build_equipment_card_text(kv: dict, row_index: int) -> str:
+    """Render a sheet row as an HTML card."""
+    def field(label: str, key: str) -> str:
+        value = (kv.get(key) or "").strip()
+        return f"{label}: <b>{html.escape(value) if value else '—'}</b>\n"
+
+    code = (kv.get("Mã MMTB") or "").strip()
+    return (
+        "🔳 <b>THÔNG TIN THIẾT BỊ</b>\n"
+        f"<i>(dòng {row_index} trong Google Sheets)</i>\n\n"
+        + field("🏷️ Tên MMTB", "machine_name")
+        + field("🔢 Mã MMTB", "Mã MMTB")
+        + field("📦 Model", "Model")
+        + field("🏭 Xưởng", "Xưởng")
+        + field("📍 Vị trí", "Vị trí")
+        + field("⚡ Trạng thái", "status")
+        + field("📝 Ghi chú", "note")
+        + f"\n🔗 <code>{html.escape(code) if code else '—'}</code>"
+    )
+
+
+def _build_equipment_card_buttons(code: str) -> InlineKeyboardMarkup:
+    buttons = []
+    if code:
+        buttons.append(
+            [InlineKeyboardButton("✏️ Sửa thiết bị này", callback_data=f"qr_edit:{code}")]
+        )
+    buttons.append([InlineKeyboardButton("🔳 Gửi lại mã QR", callback_data=f"qr_again:{code}")])
+    return InlineKeyboardMarkup(buttons)
+
+
+async def qr_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """`/qr <Mã MMTB>` — re-issue the QR label for one asset."""
+    if not context.args:
+        await update.message.reply_text(
+            "🔳 <b>Cách dùng:</b>\n"
+            "<code>/qr &lt;Mã MMTB&gt;</code>\n\n"
+            "Ví dụ: <code>/qr B22402081</code>\n\n"
+            "Mẹo: mã QR cũng được gửi tự động sau mỗi lần lưu thiết bị.",
+            parse_mode="HTML",
+        )
+        return
+
+    code = context.args[0].strip()
+    try:
+        record = await sheet_service.lookup_row_by_mmtb_raise_errors(code)
+    except Exception as exc:
+        logging.exception("[QR CMD] Lookup failed")
+        await update.message.reply_text(
+            f"⚠️ Không truy vấn được Google Sheets:\n<code>{html.escape(str(exc))}</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    if not record:
+        await update.message.reply_text(
+            f"🔍 Không tìm thấy mã <code>{html.escape(code)}</code> trong Google Sheets.",
+            parse_mode="HTML",
+        )
+        return
+
+    sent = await _send_equipment_qr(context, update.message.chat_id, record["kv"])
+    if not sent:
+        await update.message.reply_text(
+            "⚠️ Không tạo được mã QR. Kiểm tra <code>QR_ENABLED</code> và gói "
+            "<code>qrcode[pil]</code> đã cài đặt chưa.",
+            parse_mode="HTML",
+        )
+
+
+
 # ─────────────────────────────────────────────
 # /start command
 # ─────────────────────────────────────────────
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Read the deep-link payload BEFORE clearing user_data: a QR scan opens
+    # https://t.me/<bot>?start=<Mã MMTB> and Telegram hands us the code in
+    # context.args.
+    deep_link_code = (context.args[0] if context.args else "").strip()
+
     context.user_data.clear()
     user_id = update.effective_user.id
     load_user_config(user_id, context)
     context.user_data["bot_state"] = BotState.NORMAL
-    
+
+    if deep_link_code:
+        return await _handle_start_deeplink(update, context, deep_link_code)
+
+
     current_factory = html.escape(context.user_data.get("factory") or "Chưa thiết lập ❌")
     current_workshop = html.escape(context.user_data.get("workshop") or "Chưa thiết lập ❌")
     current_position = html.escape(context.user_data.get("current_position") or "Chưa thiết lập ❌")
@@ -653,20 +802,27 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # /help command
 # ─────────────────────────────────────────────
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    engine_hint = "Paddle hoặc Gemini" if PADDLE_ENABLED else "Gemini"
     await update.message.reply_text(
         "📖 <b>Hướng dẫn sử dụng</b>\n\n"
         "1. Gửi ảnh nhãn máy/thiết bị vào chat\n"
-        "2. Chọn engine OCR (Paddle hoặc Gemini)\n"
+        f"2. Chọn engine OCR ({engine_hint})\n"
         "3. Kiểm tra kết quả và xác nhận hoặc sửa\n"
-        "4. Dữ liệu được lưu vào Google Sheets\n\n"
+        "4. Dữ liệu được lưu vào Google Sheets\n"
+        "5. Bot gửi kèm <b>mã QR</b> của thiết bị để in/dán lên máy\n\n"
         "<b>Lệnh:</b>\n"
         "/start  — Bắt đầu lại\n"
         "/cancel — Huỷ thao tác hiện tại\n"
         "/x      — Màn hình cấu hình Xưởng & Vị trí\n"
         "/l [vị_trí]   — Thiết lập vị trí cột nhanh\n"
         "/f [mã_mmtb]   — Tìm MMTB có sẵn\n"
+        "/qr [mã_mmtb]  — Gửi lại mã QR của thiết bị\n"
         "/n      — Thêm thiết bị thủ công\n"
-        "/help   — Xem hướng dẫn này",
+        "/help   — Xem hướng dẫn này\n\n"
+        "<b>Về mã QR:</b>\n"
+        "📷 Dòng 1 chứa toàn bộ thông tin máy → quét được <b>không cần mạng</b>.\n"
+        "🔗 Dòng 2 là link mở bot để tra cứu dữ liệu <b>mới nhất</b> trên Sheet.",
+
         parse_mode="HTML",
     )
     return ConversationHandler.END
@@ -690,8 +846,10 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     photo = update.message.photo[-1]          # largest available resolution
     context.user_data["pending_file_id"] = photo.file_id
 
-    keyboard = [
-        [InlineKeyboardButton("🔵 Paddle OCR", callback_data=CB_PADDLE)],
+    keyboard = []
+    if PADDLE_ENABLED:
+        keyboard.append([InlineKeyboardButton("🔵 Paddle OCR", callback_data=CB_PADDLE)])
+    keyboard += [
         [InlineKeyboardButton(f"✨ Gemini {GEMINI_MODEL}", callback_data=CB_GEMINI_1)],
         [InlineKeyboardButton(f"✨ Gemini {GEMINI_MODEL_2}", callback_data=CB_GEMINI_2)],
         [InlineKeyboardButton(f"✨ Gemini {GEMINI_MODEL_3}", callback_data=CB_GEMINI_3)],
@@ -918,6 +1076,125 @@ async def handle_status_choice(update: Update, context: ContextTypes.DEFAULT_TYP
     return CONFIRM_RESULT
 
 
+# ═════════════════════════════════════════════
+# SAVE HELPERS — one place that knows the 3 outcomes
+#
+#   exception            -> ❌ "Lưu thất bại: <lý do>"
+#   inserted == []       -> ⚠️ "Không có dòng nào được ghi (trùng mã)"
+#   inserted non-empty   -> ✅ "Đã lưu n thiết bị"  (+ QR, best-effort)
+#
+# Every save call-site MUST go through here so the bot can never report a
+# success that did not touch the sheet.
+# ═════════════════════════════════════════════
+async def _persist_and_report(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    ocr_results: list,
+    source: str,
+    force: bool = False,
+) -> list:
+    """Append records to Google Sheets and report the real outcome.
+
+    Returns the list of Mã MMTB values that were actually written (empty when
+    everything was a duplicate, or when the write failed).
+    """
+    try:
+        inserted = await sheet_service.append_results(ocr_results, source, force=force)
+    except (SheetsUnavailableError, SheetsWriteError) as exc:
+        logging.error(f"[{source}] Write failed: {exc}")
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                "❌ <b>Lưu vào Google Sheets thất bại</b>\n\n"
+                f"<code>{html.escape(str(exc))}</code>\n\n"
+                "Vui lòng thử lại hoặc báo quản trị viên kiểm tra quyền truy cập Sheet."
+            ),
+            parse_mode="HTML",
+        )
+        return []
+    except Exception as exc:  # defensive: never leak a raw traceback to the user
+        logging.exception(f"[{source}] Unexpected save error")
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                "❌ <b>Lưu vào Google Sheets thất bại</b>\n\n"
+                f"<code>{html.escape(str(exc))}</code>"
+            ),
+            parse_mode="HTML",
+        )
+        return []
+
+    if not inserted:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                "⚠️ <b>Không có dòng nào được ghi.</b>\n\n"
+                f"Cả <b>{len(ocr_results)}</b> mã đã tồn tại trong Google Sheets (bị chặn trùng).\n\n"
+                "💡 Dùng <code>/f &lt;mã&gt;</code> để xem hoặc sửa bản ghi cũ."
+            ),
+            parse_mode="HTML",
+        )
+        return []
+
+    return inserted
+
+
+async def _send_equipment_qr(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    kv: dict,
+    bot_username: str = "",
+) -> bool:
+    """Send one QR photo. Best-effort: never raises into the save flow."""
+    try:
+        if not bot_username:
+            bot_username = await qr_service.resolve_bot_username_async(context)
+        result = qr_service.format_equipment_qr(kv, bot_username)
+        if not result:
+            return False
+        buffer, caption = result
+        await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=buffer,
+            caption=caption,
+            parse_mode="HTML",
+        )
+        return True
+    except Exception as exc:
+        logging.warning(f"[QR] Could not send equipment QR: {exc}")
+        return False
+
+
+async def _send_batch_qr(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    kv_list: list,
+    bot_username: str = "",
+) -> bool:
+    """Send one grid QR photo for a batch. Best-effort: never raises."""
+    records = [kv for kv in (kv_list or []) if kv]
+    if not records:
+        return False
+    try:
+        if not bot_username:
+            bot_username = await qr_service.resolve_bot_username_async(context)
+        result = qr_service.format_batch_qr(records, bot_username)
+        if not result:
+            return False
+        buffer, caption = result
+        await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=buffer,
+            caption=caption,
+            parse_mode="HTML",
+        )
+        return True
+    except Exception as exc:
+        logging.warning(f"[QR] Could not send batch QR: {exc}")
+        return False
+
+
+
 # ─────────────────────────────────────────────
 # OCR validation & Save helpers
 # ─────────────────────────────────────────────
@@ -935,16 +1212,22 @@ async def _save_ocr_data(query, context, source: str, force_dup: bool = False):
         parse_mode="Markdown",
     )
     logging.info(f"[BOT] Saving to Google Sheets triggered from {source}")
-    try:
-        kv         = context.user_data["kv"]
-        ocr_result = OCRResult(
-            markdown=context.user_data.get("markdown_text", ""),
-            key_value=kv,
-        )
-        await sheet_service.append_results([ocr_result], source, force=force_dup)
+
+    kv = context.user_data["kv"]
+    ocr_result = OCRResult(
+        markdown=context.user_data.get("markdown_text", ""),
+        key_value=kv,
+    )
+
+    chat_id = query.message.chat_id
+    inserted = await _persist_and_report(
+        context, chat_id, [ocr_result], source, force=force_dup
+    )
+
+    if inserted:
         context.user_data["sheets_saved"] = True
         logging.info("Machine saved successfully")
-        
+
         user_id = query.from_user.id
         current_pos = context.user_data.get("current_position") or get_user_location(user_id)
         reply_markup = get_position_adjustment_keyboard(current_pos) if current_pos else None
@@ -960,20 +1243,18 @@ async def _save_ocr_data(query, context, source: str, force_dup: bool = False):
         )
 
         await context.bot.send_message(
-            chat_id=query.message.chat_id,
+            chat_id=chat_id,
             text=msg_text,
             reply_markup=reply_markup,
             parse_mode="HTML",
         )
-    except Exception as e:
-        logging.exception(e)
-        await context.bot.send_message(
-            chat_id=query.message.chat_id,
-            text=f"⚠️ Lưu vào Google Sheets thất bại:\n`{str(e)}`",
-            parse_mode="Markdown",
-        )
+
+        # QR last, best-effort: a broken QR must never break the save flow.
+        await _send_equipment_qr(context, chat_id, kv)
+
     context.user_data.clear()
     return ConversationHandler.END
+
 
 
 async def _do_mmtb_validation_check(query, context, source: str) -> Optional[int]:
@@ -1497,13 +1778,18 @@ async def handle_manual_save_confirmation(update: Update, context: ContextTypes.
     )
     logging.info("[BOT] Saving to Google Sheets triggered from TELEGRAM_MANUAL step")
 
-    try:
-        kv = context.user_data["kv"]
-        ocr_result = OCRResult(
-            markdown=context.user_data.get("markdown_text", ""),
-            key_value=kv,
-        )
-        await sheet_service.append_results([ocr_result], "TELEGRAM_MANUAL")
+    kv = context.user_data["kv"]
+    ocr_result = OCRResult(
+        markdown=context.user_data.get("markdown_text", ""),
+        key_value=kv,
+    )
+
+    chat_id = query.message.chat_id
+    inserted = await _persist_and_report(
+        context, chat_id, [ocr_result], "TELEGRAM_MANUAL"
+    )
+
+    if inserted:
         context.user_data["sheets_saved"] = True
         logging.info("Machine saved successfully")
 
@@ -1512,23 +1798,20 @@ async def handle_manual_save_confirmation(update: Update, context: ContextTypes.
         reply_markup = get_position_adjustment_keyboard(current_pos) if current_pos else None
 
         await context.bot.send_message(
-            chat_id=query.message.chat_id,
+            chat_id=chat_id,
             text="✅ <b>Đã thêm thiết bị mới vào Google Sheets!</b>\n\n"
                  "💡 <b>Nhắc nhở:</b> Đừng quên kiểm tra và cập nhật vị trí mặc định của bạn bằng lệnh <code>/l [vị_trí]</code> (nếu cần thiết) khi đổi khu vực nhé!\n\n"
                  "Gửi ảnh hoặc dùng /n để thêm thiết bị tiếp theo.",
             reply_markup=reply_markup,
             parse_mode="HTML",
         )
-    except Exception as e:
-        logging.exception(e)
-        await context.bot.send_message(
-            chat_id=query.message.chat_id,
-            text=f"⚠️ Lưu vào Google Sheets thất bại:\n`{str(e)}`",
-            parse_mode="Markdown",
-        )
+
+        # QR last, best-effort.
+        await _send_equipment_qr(context, chat_id, kv)
 
     context.user_data.clear()
     return ConversationHandler.END
+
 
 
 # ═════════════════════════════════════════════
@@ -1667,18 +1950,15 @@ async def handle_find_save_confirmation(update: Update, context: ContextTypes.DE
     )
 
     try:
-        ocr_result = OCRResult(
-            markdown=context.user_data.get("markdown_text", ""),
-            key_value=kv,
-        )
-        from app.helpers import extract_row_data
-        row_data = extract_row_data(ocr_result.key_value)
+        # Only the 6 bot-owned columns are written, so operator data living in
+        # NOTE (G) and QRCODE (H) survives the edit.
+        row_data = extract_row_data_for_update(kv)
 
         success = await sheet_service.update_row_in_sheet(row_index, row_data, "FIND_UPDATE")
 
         if success:
             context.user_data["sheets_saved"] = True
-            
+
             user_id = query.from_user.id
             current_pos = context.user_data.get("current_position") or get_user_location(user_id)
             reply_markup = get_position_adjustment_keyboard(current_pos) if current_pos else None
@@ -1693,6 +1973,9 @@ async def handle_find_save_confirmation(update: Update, context: ContextTypes.DE
                 reply_markup=reply_markup,
                 parse_mode="HTML",
             )
+
+            # QR reflects the values that were just written. Best-effort.
+            await _send_equipment_qr(context, query.message.chat_id, kv)
         else:
             await context.bot.send_message(
                 chat_id=query.message.chat_id,
@@ -1702,12 +1985,13 @@ async def handle_find_save_confirmation(update: Update, context: ContextTypes.DE
         logging.exception(e)
         await context.bot.send_message(
             chat_id=query.message.chat_id,
-            text=f"⚠️ Lỗi khi cập nhật:\n`{str(e)}`",
-            parse_mode="Markdown",
+            text=f"⚠️ Lỗi khi cập nhật:\n<code>{html.escape(str(e))}</code>",
+            parse_mode="HTML",
         )
 
     context.user_data.clear()
     return ConversationHandler.END
+
 
 
 # ═════════════════════════════════════════════
@@ -1718,14 +2002,17 @@ async def handle_find_save_confirmation(update: Update, context: ContextTypes.DE
 # Helper: build OCR engine inline keyboard (reused from single-image flow)
 # ─────────────────────────────────────────────
 def _multi_engine_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔵 Paddle OCR",              callback_data=CB_MULTI_PADDLE)],
+    rows = []
+    if PADDLE_ENABLED:
+        rows.append([InlineKeyboardButton("🔵 Paddle OCR", callback_data=CB_MULTI_PADDLE)])
+    rows += [
         [InlineKeyboardButton(f"✨ Gemini {GEMINI_MODEL}",   callback_data=CB_MULTI_GEMINI_1)],
         [InlineKeyboardButton(f"✨ Gemini {GEMINI_MODEL_2}", callback_data=CB_MULTI_GEMINI_2)],
         [InlineKeyboardButton(f"✨ Gemini {GEMINI_MODEL_3}", callback_data=CB_MULTI_GEMINI_3)],
         [InlineKeyboardButton(f"✨ Gemini {GEMINI_MODEL_4}", callback_data=CB_MULTI_GEMINI_4)],
         [InlineKeyboardButton(f"✨ Gemini {GEMINI_MODEL_5}", callback_data=CB_MULTI_GEMINI_5)],
-    ])
+    ]
+    return InlineKeyboardMarkup(rows)
 
 
 # ─────────────────────────────────────────────
@@ -2195,28 +2482,62 @@ async def handle_multi_save_confirm(update: Update, context: ContextTypes.DEFAUL
     )
     logging.info(f"[MULTI] Saving {len(valid_machines)} valid machines")
 
+    chat_id = query.message.chat_id
     try:
         ocr_results = [
             OCRResult(markdown=m["markdown"], key_value=m["kv"])
             for m in valid_machines
         ]
-        await sheet_service.append_results(ocr_results, "TELEGRAM_MULTI", force=False)
-        logging.info(f"[MULTI] Saved {len(valid_machines)} machines successfully")
+        inserted = await sheet_service.append_results(
+            ocr_results, "TELEGRAM_MULTI", force=False
+        )
+    except (SheetsUnavailableError, SheetsWriteError) as exc:
+        logging.error(f"[MULTI] Write failed: {exc}")
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                "❌ <b>Lưu vào Google Sheets thất bại</b>\n\n"
+                f"<code>{html.escape(str(exc))}</code>"
+            ),
+            parse_mode="HTML",
+        )
+        inserted = []
+    except Exception as exc:
+        logging.exception("[MULTI] Failed to save to Google Sheets")
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="❌ Không thể lưu dữ liệu.\n\nVui lòng thử lại.",
+        )
+        inserted = []
+
+    if inserted:
+        skipped = len(valid_machines) - len(inserted)
+        note = f"\n\n⚠️ Bỏ qua <b>{skipped}</b> mã đã tồn tại trong Sheet." if skipped > 0 else ""
+
+        logging.info(f"[MULTI] Saved {len(inserted)} machines successfully")
 
         await context.bot.send_message(
-            chat_id=query.message.chat_id,
+            chat_id=chat_id,
             text=(
-                f"✅ <b>Đã lưu thành công {len(valid_machines)} thiết bị vào Google Sheets!</b>\n\n"
+                f"✅ <b>Đã lưu thành công {len(inserted)} thiết bị vào Google Sheets!</b>{note}\n\n"
                 "Bạn có thể tiếp tục gửi ảnh để đọc lô tiếp theo."
             ),
             parse_mode="HTML",
         )
-    except Exception as e:
-        logging.exception("[MULTI] Failed to save to Google Sheets")
-        await context.bot.send_message(
-            chat_id=query.message.chat_id,
-            text="❌ Không thể lưu dữ liệu.\n\nVui lòng thử lại."
-        )
+
+        # Batch QR only for codes that were really written, so we never print a
+        # QR for a row that was skipped as a duplicate.
+        inserted_set = {code.strip().lower() for code in inserted}
+        qr_records = [
+            m["kv"] for m in valid_machines
+            if _normalize(_get_kv(m["kv"], "Mã MMTB")) in inserted_set
+        ]
+        await _send_batch_qr(context, chat_id, qr_records)
+    elif valid_machines:
+        # Nothing written because every code already existed (or the write failed,
+        # in which case the user was already told above).
+        pass
+
 
     # ── Restore multi-image state for next batch ──────────────────────────
     context.user_data["bot_state"]   = BotState.MULTI_IMAGE_COLLECTING
@@ -2360,6 +2681,102 @@ conv_handler = ConversationHandler(
     allow_reentry=True,
 )
 
+# ═════════════════════════════════════════════
+# QR deep-link inline buttons
+# ═════════════════════════════════════════════
+async def handle_qr_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle "Sửa thiết bị này" / "Gửi lại mã QR" from a scanned label."""
+    query = update.callback_query
+    await query.answer()
+
+    data = query.data or ""
+    action, _, code = data.partition(":")
+    code = code.strip()
+    if not code:
+        return ConversationHandler.END
+
+    if action == "qr_again":
+        sent = await _send_equipment_qr(context, query.message.chat_id, {"Mã MMTB": code})
+        if not sent:
+            await query.answer("Không tạo được mã QR.", show_alert=True)
+        return ConversationHandler.END
+
+    if action == "qr_edit":
+        # Reuse the exact /f lookup + confirm + in-place update flow: seed the
+        # conversation state and hand control to the FIND_EDIT step.
+        try:
+            record = await sheet_service.lookup_row_by_mmtb_raise_errors(code)
+        except Exception as exc:
+            logging.exception("[QR CALLBACK] Lookup failed")
+            await query.message.reply_text(
+                f"⚠️ Không truy vấn được Google Sheets:\n<code>{html.escape(str(exc))}</code>",
+                parse_mode="HTML",
+            )
+            return ConversationHandler.END
+
+        if not record:
+            await query.message.reply_text(
+                f"🔍 Không tìm thấy mã <code>{html.escape(code)}</code>.",
+                parse_mode="HTML",
+            )
+            return ConversationHandler.END
+
+        context.user_data["find_kv"] = record["kv"]
+        context.user_data["find_row_index"] = record["row_index"]
+        context.user_data["find_mmtb_code"] = code
+
+        # Mirror exactly what handle_find_edit_choice() sets up for the shared
+        # field-edit loop, so "save" performs an in-place UPDATE, not an append.
+        context.user_data["kv"] = dict(record["kv"])
+        context.user_data["markdown_text"] = ""
+        context.user_data["engine_name"] = "Chỉnh sửa từ QR"
+        context.user_data["processing_time"] = "—"
+        context.user_data["field_index"] = 0
+        context.user_data["is_find_edit"] = True
+
+        await query.edit_message_text(
+            "✏️ <b>Bắt đầu sửa thông tin...</b>\n\n"
+            "Nhập giá trị mới hoặc bấm nút <b>Giữ nguyên</b> để giữ giá trị cũ.",
+            parse_mode="HTML",
+        )
+        return await _ask_next_field(context, query.message.chat_id)
+
+
+    return ConversationHandler.END
+
+
+# ═════════════════════════════════════════════
+# Global error handler
+# ═════════════════════════════════════════════
+async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Keep the bot alive on transient network / polling conflicts.
+
+    A 409 ``Conflict`` (two instances polling the same token) is logged once
+    instead of flooding the log with a traceback every few seconds.
+    """
+    error = context.error
+
+    if isinstance(error, Conflict):
+        if not context.bot_data.get("_conflict_logged"):
+            context.bot_data["_conflict_logged"] = True
+            logging.error(
+                "[BOT] 409 Conflict — another instance is polling with this token. "
+                "Stop the duplicate process (see scratch/kill_bots.py)."
+            )
+        return
+
+    if isinstance(error, NetworkError):
+        logging.warning(f"[BOT] Network error (retried automatically): {error}")
+        return
+
+    if isinstance(error, TelegramError):
+        logging.warning(f"[BOT] Telegram error: {error}")
+        return
+
+    logging.error("[BOT] Unhandled exception", exc_info=error)
+
+
+
 if __name__ == "__main__":
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
@@ -2373,6 +2790,14 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("start",  start))
     app.add_handler(CommandHandler("help",   help_cmd))
     app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(CommandHandler("qr",     qr_cmd))
+
+    # ── QR deep-link inline buttons (edit / re-send label) ────────────────────
+    app.add_handler(CallbackQueryHandler(handle_qr_callback, pattern="^qr_(edit|again):"))
+
+    # ── Global error handler: keeps 409/NetworkError noise out of the log ─────
+    app.add_error_handler(handle_error)
+
 
     # ── Main menu ReplyKeyboard text buttons ──────────────────────────────────
     app.add_handler(MessageHandler(
@@ -2407,5 +2832,5 @@ if __name__ == "__main__":
     app.add_handler(CallbackQueryHandler(handle_position_adjustment_callback, pattern="^pos_set:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_unexpected_text))
 
-    logging.info(f"Bot running | Paddle: {PADDLE_ENDPOINT} | Gemini: {GEMINI_ENDPOINT}")
+    logging.info(f"Bot running | Paddle: {PADDLE_ENDPOINT if PADDLE_ENABLED else 'disabled (no credentials)'} | Gemini: {GEMINI_ENDPOINT}")
     app.run_polling()

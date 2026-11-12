@@ -22,3 +22,12 @@ credentials.json
 workshops.json
 
 images/
+
+# Generated QR label exports (see scratch/backfill_qr.py)
+scratch/qr_out/
+
+# Test / tooling caches
+.pytest_cache/
+.coverage
+htmlcov/
+

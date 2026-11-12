@@ -7,13 +7,30 @@ from app.helpers import (
     GOOGLE_SHEETS_ENABLED,
     GOOGLE_SHEETS_NAME,
     _normalize,
+    _cell,
+    MMTB_COL_IDX,
     append_results_to_sheet_sync,
     update_row_in_sheet_sync,
     lookup_row_by_mmtb_sync,
+    SheetsUnavailableError,
 )
 from app.schemas import OCRResult
 
 logger = logging.getLogger(__name__)
+
+
+# Canonical mapping: sheet column index → internal kv key (single source of truth)
+COLUMN_TO_KV_KEY: Dict[int, str] = {
+    0: "machine_name",
+    1: "Mã MMTB",
+    2: "Model",
+    3: "Xưởng",
+    4: "Vị trí",
+    5: "status",
+    6: "note",
+    7: "qrcode",
+}
+
 
 
 class SheetService:
@@ -51,46 +68,40 @@ class SheetService:
         """
         def _lookup():
             if not GOOGLE_SHEETS_ENABLED:
-                raise RuntimeError("Google Sheets integration is disabled in configuration.")
+                raise SheetsUnavailableError(
+                    "Google Sheets integration is disabled in configuration."
+                )
 
             gsclient = get_gspread_client()
             if not gsclient:
-                raise RuntimeError("Failed to initialize or authorize Google Sheets client.")
+                raise SheetsUnavailableError(
+                    "Failed to initialize or authorize Google Sheets client."
+                )
 
             # This can raise gspread.exceptions.APIError, httpx.HTTPError, etc.
             spreadsheet = gsclient.open(GOOGLE_SHEETS_NAME)
-            worksheet   = get_target_worksheet(spreadsheet)
-            all_values  = worksheet.get_all_values()
+            worksheet = get_target_worksheet(spreadsheet)
+            all_values = worksheet.get_all_values()
 
             if not all_values or len(all_values) < 2:
                 return None
 
             norm_search = _normalize(mmtb_code)
-            MMTB_COL_IDX = 1
-
-            col_to_key = {
-                0: "machine_name",
-                1: "Mã MMTB",
-                2: "Model",
-                3: "Xưởng",
-                4: "Vị trí",
-                5: "status",
-            }
 
             for row_num, row in enumerate(all_values[1:], start=2):  # skip header row
-                if len(row) > MMTB_COL_IDX:
-                    cell_val = row[MMTB_COL_IDX].strip()
-                    if _normalize(cell_val) == norm_search:
-                        kv = {}
-                        for col_idx, val in enumerate(row):
-                            key = col_to_key.get(col_idx, f"col_{col_idx}")
-                            kv[key] = val.strip()
-                        logger.info(
-                            f"[SheetService] Found '{mmtb_code}' at row {row_num}."
-                        )
-                        return {"row_index": row_num, "kv": kv}
+                cell_val = _cell(row, MMTB_COL_IDX)
+                if cell_val and _normalize(cell_val) == norm_search:
+                    kv = {}
+                    for col_idx in range(max(len(row), len(COLUMN_TO_KV_KEY))):
+                        key = COLUMN_TO_KV_KEY.get(col_idx, f"col_{col_idx}")
+                        kv[key] = _cell(row, col_idx)
+                    logger.info(
+                        f"[SheetService] Found '{mmtb_code}' at row {row_num}."
+                    )
+                    return {"row_index": row_num, "kv": kv}
 
             logger.info(f"[SheetService] '{mmtb_code}' not found in sheet.")
             return None
 
         return await asyncio.to_thread(_lookup)
+
