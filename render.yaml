@@ -1,36 +1,96 @@
 services:
+  # ───────────────────────────────────────────────────────────────────────────
+  #  1. FastAPI OCR backend (public HTTPS). Only Gemini — PaddleOCR is not used.
+  #     Free tier: spins down after ~15 min idle -> keep alive with a Cloudflare
+  #     Worker cron (see README §15.6). First request after a spin-down needs
+  #     Telegram's 55 s client budget, which the bot's httpx timeout covers.
+  # ───────────────────────────────────────────────────────────────────────────
   - type: web
-    name: paddleocr-api-wrapper
+    name: equipment-ocr-api
     runtime: python
+    plan: free
+    region: singapore
+    branch: feat/qr-codes-and-key-rotation
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
     envVars:
-      - key: PADDLE_API_KEY
-        sync: true
-      - key: PADDLE_BASE_URL
-        sync: true
-      - key: PADDLE_API_SECRET
-        sync: true
-        value: ""
-      - key: MODEL
-        value: "PaddleOCR-VL-1.5"
-      - key: POLL_INTERVAL
-        value: "5"
-      - key: MAX_WAIT_SECONDS
-        value: "300"
+      # Gemini key rotation (1..5). Keys 3-5 are optional; leave them empty and
+      # they are simply skipped (see app/config/__init__.py).
       - key: GEMINI_API_KEY
         sync: true
       - key: GEMINI_MODEL
-        value: "gemini-2.5-flash-lite"
+        value: "gemini-3.5-flash-lite"
+      - key: GEMINI_API_KEY_2
+        sync: true
+      - key: GEMINI_MODEL_2
+        value: "gemini-3.5-flash-lite"
+      - key: GEMINI_API_KEY_3
+        sync: true
+      - key: GEMINI_MODEL_3
+        value: "gemini-3.6-flash"
+      - key: GEMINI_API_KEY_4
+        sync: true
+      - key: GEMINI_MODEL_4
+        value: "gemini-3.6-flash"
+      - key: GEMINI_API_KEY_5
+        sync: true
+      - key: GEMINI_MODEL_5
+        value: "gemini-3.6-flash"
+      # Google Sheets: no credentials.json on Render (git-ignored), so the
+      # service-account JSON must be supplied as a single-line env var.
+      - key: GOOGLE_SHEETS_CREDENTIALS_JSON
+        sync: true
       - key: GOOGLE_SHEETS_NAME
         value: "OCR_EQ_PARSER"
       - key: GOOGLE_SHEETS_TAB_INDEX
         value: "0"
       - key: GOOGLE_SHEETS_DEDUP_ENABLED
         value: "true"
-      # QR code — bot username (no @) is required for the deep link / QRCODE cell
+      - key: IMAGE_MAX_DIMENSION
+        value: "1600"
+      - key: IMAGE_JPEG_QUALITY
+        value: "85"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  2. Telegram bot daemon (long polling, no inbound port needed).
+  #     Free web services are suspended when traffic stops, which kills the
+  #     poller, so this runs as a `web` service WITH the built-in /health
+  #     keep-alive endpoint (see initbot.py) that a Cloudflare Worker cron hits
+  #     every 5 minutes. An "always-on" worker would cost $7/mo; this keeps the
+  #     whole stack on the free tier.
+  #     NOTE: only ONE instance may poll a given TELEGRAM_BOT_TOKEN, otherwise
+  #     Telegram returns 409 Conflict. Stop any local initbot.py first.
+  # ───────────────────────────────────────────────────────────────────────────
+  - type: web
+    name: equipment-ocr-bot
+    runtime: python
+    plan: free
+    region: singapore
+    branch: feat/qr-codes-and-key-rotation
+    buildCommand: pip install -r requirements.txt
+    startCommand: python initbot.py
+    healthCheckPath: /health
+    envVars:
+      # --- Telegram (required) ---
+      - key: TELEGRAM_BOT_TOKEN
+        sync: true
+      # Bot username WITHOUT @. Required for the QR deep link / QRCODE cell.
       - key: TELEGRAM_BOT_USERNAME
         sync: true
+      # --- Backend the bot forwards photos to (Render private network URL) ---
+      - key: API_BASE_URL
+        value: http://equipment-ocr-api:8000
+      # --- Google Sheets (the bot writes rows itself) ---
+      - key: GOOGLE_SHEETS_CREDENTIALS_JSON
+        sync: true
+      - key: GOOGLE_SHEETS_NAME
+        value: "OCR_EQ_PARSER"
+      - key: GOOGLE_SHEETS_TAB_INDEX
+        value: "0"
+      - key: GOOGLE_SHEETS_DEDUP_ENABLED
+        value: "true"
+      # --- QR code labels ---
       - key: QR_ENABLED
         value: "true"
       - key: QR_BOX_SIZE
@@ -41,5 +101,21 @@ services:
         value: "M"
       - key: QR_TZ
         value: "Asia/Ho_Chi_Minh"
+      # --- Engine labels must match the API service, or operators tap a model
+      #     name the backend does not serve ---
+      - key: GEMINI_MODEL
+        value: "gemini-3.5-flash-lite"
+      - key: GEMINI_MODEL_2
+        value: "gemini-3.5-flash-lite"
+      - key: GEMINI_MODEL_3
+        value: "gemini-3.6-flash"
+      - key: GEMINI_MODEL_4
+        value: "gemini-3.6-flash"
+      - key: GEMINI_MODEL_5
+        value: "gemini-3.6-flash"
+      # --- Optional: only needed if this host cannot reach Telegram directly ---
+      - key: TELEGRAM_PROXY
+        value: ""
+
 
 

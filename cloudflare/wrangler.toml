@@ -1,0 +1,29 @@
+# ─────────────────────────────────────────────────────────────────────────────
+#  Cloudflare Worker — keep-alive cron for the free-tier Render services.
+#
+#  Render free web services are suspended after ~15 min without traffic, which
+#  kills the Telegram long-polling loop. This Worker pings every 14 min 30 s
+#  (≈ 103 calls/day — well under the free Workers limit of 100,000/day).
+#
+#  IMPORTANT: Cloudflare Cron Triggers are UTC-only, and plain cron syntax has
+#  no "every 14.5 minutes" form. `*/15` would drift and is *not* the same as
+#  14m30s, so the schedule is driven by a 1-minute trigger and the handler
+#  only fires the real pings when `Date.now() / 1000 % 870 < 60`
+#  (870 s = 14 min 30 s). Pair it with `*/1 * * * *`.
+# ─────────────────────────────────────────────────────────────────────────────
+
+name = "ocr-bot-keepalive"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+# Secrets (set with `npx wrangler secret put <NAME>`), NOT plain vars:
+#   RENDER_BOT_URL  -> https://equipment-ocr-bot.onrender.com
+#   RENDER_API_URL  -> https://equipment-ocr-api.onrender.com
+#   PING_SECRET     -> optional shared token, echoed back as a header
+triggers = { crons = ["*/1 * * * *"] }
+
+[vars]
+# Target path hit on each service. /health is implemented by both services.
+HEALTH_PATH = "/health"
+# 14 min 30 s in seconds.
+PING_INTERVAL_SECONDS = "870"

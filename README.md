@@ -696,18 +696,85 @@ The repository includes several purpose-built diagnostic tools:
 - **Cause**: The nameplate image contains heavy company logos or skewed orientation.
 - **Fix**: Ensure the operator snaps the photo straight-on without harsh reflective flash. In cases of imperfect recognition, use the bot's interactive "✏️ Sai, sửa lại" prompt or `/f` lookup to adjust values.
 
+### 6. `telegram.error.TimedOut` / `httpx.ConnectTimeout` on startup
+Symptom — the bot dies immediately with:
+
+```
+Network Retry Loop (Bootstrap Initialize Application): Timed out ...
+  telegram/request/_httpxrequest.py -> raise TimedOut
+httpcore.ConnectTimeout
+```
+
+- **Cause**: **Outbound TCP 443 to Telegram is blocked** (ISP-level block on `149.154.0.0/16`, corporate firewall, or a VPN that does not cover this process). It is *not* a bad token: `ConnectTimeout` means no HTTP response was ever received. A bad token would give `Unauthorized`; a duplicate instance gives `Conflict`.
+- **Verify** (PowerShell):
+  ```powershell
+  $ProgressPreference='SilentlyContinue'
+  Test-NetConnection api.telegram.org -Port 443 -InformationLevel Quiet   # False = blocked
+  ```
+- **Fix**, in order of preference:
+  1. Route Telegram traffic through a proxy — set `TELEGRAM_PROXY=http://127.0.0.1:7890` (socks5 also works). The bot applies it **only to Telegram**, so Gemini and the local API call are unaffected. Never export `HTTPS_PROXY` globally for this: it would reroute the Gemini calls too.
+  2. Enable a VPN in TUN/system-proxy mode.
+  3. Deploy to a host with unrestricted outbound access (Render, VPS outside the network) — see §15.
+
+The bot now probes `https://api.telegram.org` at startup and prints one actionable line (then exits) instead of a 60-line traceback.
+
+### 7. Bot answers slowly the first time after a period of inactivity (Render free tier)
+- **Cause**: Free Render web services are suspended after ~15 minutes without inbound traffic. The Telegram long-polling socket dies with them, so the next photo triggers a cold start (~50 s).
+- **Fix**: keep the instance awake with the Cloudflare Worker cron in §15.6, and/or upgrade the bot service to an always-on plan.
+
 ---
 
 ## 15. Deployment Notes
 
 ### Render.com Production Deployment
-This repository is pre-configured for deployment on **Render.com** via the included [render.yaml](file:///d:/Backup/WebDesign/Python/eqparsing/render.yaml) and [Procfile](file:///d:/Backup/WebDesign/Python/eqparsing/Procfile).
+
+> [!IMPORTANT]
+> **Free-tier, two-service layout.** [render.yaml](render.yaml) now defines **two** services:
+> | Service | Type | Command | Purpose |
+> |---|---|---|---|
+> | `equipment-ocr-api` | web | `uvicorn app.main:app` | FastAPI OCR backend (`/parse-text-gemini`, `/health`) |
+> | `equipment-ocr-bot` | web | `python initbot.py` | Telegram bot daemon + its own `/health` keep-alive endpoint |
+>
+> PaddleOCR is **not** deployed (Gemini only), and the bot runs as a `web` service rather than a `worker` so that both stay on the free tier. The trade-off is that free instances sleep when idle — §15.6 solves that with a Cloudflare cron.
 
 #### Option A: Render Blueprints (Recommended)
-1. Push this repository to GitHub or GitLab.
-2. In the Render Dashboard, create a **New Blueprint Instance** and connect the repository.
-3. Render automatically detects `render.yaml`, provisions the web service, configures default environment variables, and deploys using:
+
+1. Push this repository to GitHub (the branch you want to deploy, e.g. `feat/qr-codes-and-key-rotation`).
+2. Create an **Environment Group** in the Render Dashboard (e.g. `equipment-ocr-secrets`) holding every secret, so both services read one copy:
+   | Variable | Notes |
+   |---|---|
+   | `TELEGRAM_BOT_TOKEN` | from @BotFather |
+   | `TELEGRAM_BOT_USERNAME` | **without** `@` |
+   | `GEMINI_API_KEY`, `GEMINI_API_KEY_2..5` | keys 3–5 optional |
+   | `GOOGLE_SHEETS_CREDENTIALS_JSON` | service-account JSON **on a single line** |
+
+   Generate the single-line JSON (run in the project root):
+   ```powershell
+   (Get-Content credentials.json -Raw | ConvertFrom-Json | ConvertTo-Json -Depth 12 -Compress)
+   ```
+   Do **not** escape the quotes — [app/helpers.py](app/helpers.py) passes the value straight to `json.loads`.
+3. In the Render Dashboard choose **New → Blueprint**, connect the repository, pick the branch, and click **Apply**. Render reads `render.yaml` and creates both services (region `singapore`).
+4. Open the **Google Sheet** (`OCR_EQ_PARSER`) → **Share** → paste the service account's `client_email` with **Editor** rights. Skipping this is the #1 cause of `SheetsUnavailableError`.
+5. Verify:
+   - `https://equipment-ocr-api.onrender.com/health` → HTTP 200 (`status` is `degraded` only if Paddle is missing, which is expected).
+   - Bot service logs show `[SETTINGS]`, `[KEEPALIVE] Listening on ...` and `Bot running | Paddle: disabled ...`, with **no** `ConnectTimeout`.
+6. **Stop any local bot** before using the deployed one — two pollers on the same token produce `409 Conflict`:
    ```bash
+   python scratch/kill_bots.py --kill --bots-only
+   ```
+
+#### How the two services talk to each other
+`API_BASE_URL` on the bot service is `http://equipment-ocr-api:8000` — the **Render private network** hostname, so photo uploads never leave Render's internal network (no public bandwidth, no extra latency). If you rename the service, update this value.
+
+#### `workshops.json` persistence
+`workshops.json` is **committed to the repository** (it holds only Telegram user-id → workshop/location defaults, no secrets), so the bot restores existing preferences on every deploy. Runtime changes are written back with an atomic temp-file + `os.replace`, which also fixes the previous behaviour where a missing target directory silently discarded the write.
+
+If you prefer runtime writes to survive redeploys, attach a Render **Disk** (paid) mounted at e.g. `/var/data` and set `BOT_DATA_DIR=/var/data`; the bot seeds that directory from the committed snapshot on first boot.
+
+#### Why `credentials.json` is not deployed
+`credentials.json` is git-ignored and must never be committed. On Render it is replaced by `GOOGLE_SHEETS_CREDENTIALS_JSON` (see step 2).
+
+#### Option B: Dedicated VPS / Linux Systemd Deployment
    uvicorn app.main:app --host 0.0.0.0 --port $PORT
    ```
 4. In the Render service dashboard, add your sensitive secrets (`PADDLE_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_SHEETS_CREDENTIALS_JSON`).
@@ -755,6 +822,80 @@ When running on an Ubuntu/Debian Linux VPS:
 
 > [!NOTE]
 > **Polling vs. Webhook**: The bot daemon currently runs in long-polling mode via `app.run_polling()`. Long-polling requires no public domain, SSL certificate, or inbound open ports for Telegram, making it ideal for firewalled factory intranets.
+
+#### 15.6 Keeping the free tier awake — Cloudflare Worker cron (every 14 min 30 s)
+
+A free Render web service is **suspended after ~15 minutes without inbound traffic**, which kills the long-polling socket: the bot looks offline until the next photo triggers a ~50 s cold start. If you do not want to pay for an always-on instance, ping the services from outside.
+
+`initbot.py` exposes a tiny ASGI endpoint on `$PORT` (started from PTB's `post_init`, stopped in `post_shutdown`):
+
+| Path | Response |
+|---|---|
+| `GET /` and `GET /health` | `200` + `{"status":"healthy","telegram_polling":true,...}` once polling runs; `503` + `{"status":"starting"}` while booting |
+| anything else | `404` |
+
+> Why a Worker cron and not `UptimeRobot`? Both work — but Cloudflare Workers are free, scriptable, and already give you retry logic. Any pinger that hits the URL every ≤15 min is enough.
+
+##### Step 1 — Local sanity check of the endpoint
+```bash
+python initbot.py
+# in another terminal:
+curl -i http://127.0.0.1:8080/health      # 200 while polling, 503 during boot
+```
+Offline self-test for the endpoint + settings store (no token needed):
+```bash
+python scratch/keepalive_selftest.py
+```
+
+##### Step 2 — Install Wrangler and log in
+```bash
+npm install -g wrangler      # or: npx wrangler@latest
+wrangler login
+```
+
+##### Step 3 — Deploy the Worker
+The Worker lives in [cloudflare/](cloudflare/): [`worker.js`](cloudflare/worker.js) and [`wrangler.toml`](cloudflare/wrangler.toml).
+```bash
+cd cloudflare
+wrangler deploy
+```
+`wrangler.toml` already contains `triggers = { crons = ["*/1 * * * *"] }` — one trigger per minute. The handler only performs a **real ping when `Date.now()/1000 % 870 < 60`**, i.e. exactly every **14 min 30 s**. Plain cron syntax cannot express 14.5 minutes (and `*/15` drifts relative to Render's idle timer), which is why the gate lives in code.
+
+Request budget: 1,440 cron invocations/day + ~103 real pings × 2 services ≈ **1,646/day**, against the free Workers allowance of **100,000/day** and **5 Cron Triggers per account**.
+
+##### Step 4 — Store the target URLs as secrets
+Replace the domains with those Render assigned to your two services:
+```bash
+wrangler secret put RENDER_BOT_URL     # https://equipment-ocr-bot.onrender.com
+wrangler secret put RENDER_API_URL     # https://equipment-ocr-api.onrender.com
+wrangler secret put PING_SECRET        # optional; sent as the X-Ping-Secret header
+```
+`wrangler.toml` also pins `HEALTH_PATH = "/health"` and `PING_INTERVAL_SECONDS = "870"`.
+
+##### Step 5 — Verify
+1. Open `https://ocr-bot-keepalive.<your-subdomain>.workers.dev/` in a browser. The `fetch` handler pings both services immediately and returns a JSON report:
+   ```json
+   { "source": "manual",
+     "results": [
+       { "url": "https://equipment-ocr-bot.onrender.com/health", "ok": true, "status": 200, "ms": 412, "attempts": 1, "error": null },
+       { "url": "https://equipment-ocr-api.onrender.com/health", "ok": true, "status": 200, "ms": 388, "attempts": 1, "error": null }
+     ] }
+   ```
+2. `wrangler tail` and wait for a scheduled run — you should see
+   `[keepalive] OK https://equipment-ocr-bot.onrender.com/health -> 200`.
+3. In the Cloudflare dashboard → **Workers & Pages → ocr-bot-keepalive → Triggers**, confirm the cron is active (propagation can take up to 15 minutes).
+4. Offline unit test of the gating/retry logic (Node 18+, no account needed):
+   ```bash
+   node cloudflare/worker.test.mjs
+   ```
+
+##### Notes and gotchas
+- **Cold-start budget.** Telegram clients time out at ~55 s. A cold start is ~50 s, so the *first* interaction after a sleep can still feel slow. The cron keeps that window small but cannot remove it; upgrade the bot service to an always-on plan if it must never sleep.
+- **Free tier hours.** Render's free plan includes 750 instance-hours/month **per workspace**; two services running 24/7 use ~1,460 h. Two services fit, a third would not.
+- **`503` is retried.** A ping that lands mid-boot returns `503`; the Worker waits 20 s and retries (3 attempts), so a sleeping service is not reported as down.
+- **Only one poller.** Keep-alive does not change the `409 Conflict` rule: never run the local bot and the Render bot on the same token simultaneously.
+- **Ping URL, not `/docs`.** `/health` on the API also exercises the Gemini credential check, so it doubles as a real readiness signal.
+
 
 ---
 

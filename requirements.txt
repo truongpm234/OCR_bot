@@ -10,9 +10,11 @@ google-genai>=0.1.0
 tenacity>=8.0.0
 pillow>=10.0.0
 oauth2client
-python-telegram-bot
 requests
-python-telegram-bot>=21.0
+# Pinned to >=22.8: it is the version the bot is developed/tested against, and
+# the 22.x line accepts an ``httpx.Proxy`` object for the optional
+# TELEGRAM_PROXY setting (see README §14). Listed once — no duplicates.
+python-telegram-bot>=22.8
 # QR code generation (BSD-2). [pil] pulls the Pillow shim we already depend on,
 # so this adds exactly one package. Lazy-imported: a missing package only
 # disables QR output, it never stops the bot from starting.

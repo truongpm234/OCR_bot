@@ -18,8 +18,14 @@ ENV/
 .pytest_cache/
 .mypy_cache/
 
+# Service-account key. Never commit the FILE — on Render (and any other
+# ephemeral host) the key is supplied through GOOGLE_SHEETS_CREDENTIALS_JSON.
 credentials.json
-workshops.json
+
+# NOTE: workshops.json is intentionally NOT ignored.
+# It only holds Telegram user_id → workshop/location defaults (no secrets) and
+# must ship with the repo so the bot restores preferences after a deploy and so
+# the same file can be used as a seed snapshot for bootstrapping a fresh volume.
 
 images/
 

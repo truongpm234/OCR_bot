@@ -84,6 +84,22 @@ PADDLE_ENABLED = bool(
     and os.getenv("PADDLE_API_KEY", os.getenv("TOKEN", "")).strip()
 )
 
+# Optional outbound proxy for Telegram only (ISP/firewall blocking 149.154.0.0/16).
+# Leave empty to connect directly. Reachability is verified at startup instead.
+TELEGRAM_PROXY = os.getenv("TELEGRAM_PROXY", "").strip()
+
+# Per-user settings store (workshop / location defaults). BOT_DATA_DIR lets
+# hosts with an ephemeral filesystem point this at a mounted persistent disk.
+BOT_DATA_DIR = os.getenv("BOT_DATA_DIR", "").strip()
+
+# Exposed by the tiny aiohttp server so external uptime pingers can keep an
+# always-on instance from spinning down.
+KEEPALIVE_HOST = os.getenv("KEEPALIVE_HOST", "0.0.0.0").strip() or "0.0.0.0"
+try:
+    KEEPALIVE_PORT = int(os.getenv("PORT", "8080") or 8080)
+except ValueError:
+    KEEPALIVE_PORT = 8080
+
 # ─────────────────────────────────────────────
 # Conversation States
 # ─────────────────────────────────────────────
@@ -259,21 +275,92 @@ def _get_kv(kv: dict, key: str) -> str:
 # ─────────────────────────────────────────────
 WORKSHOP_FILE = "workshops.json"
 
+# Resolved location of the settings file.
+#   BOT_DATA_DIR set  -> <BOT_DATA_DIR>/workshops.json  (e.g. /var/data on Render)
+#   else              -> ./workshops.json               (project root, as before)
+#
+# On a host with an EPHEMERAL filesystem (Render/Fly/Heroku) the project root is
+# recreated from the git checkout on every deploy, so runtime writes are lost.
+# To keep user preferences we either read/write the committed file in place
+# (repo baked into the image, writable) or point BOT_DATA_DIR at a persistent
+# disk. Volume usage is detected so the seed file is not re-copied over changes.
+_SETTINGS_PATH = (
+    os.path.join(BOT_DATA_DIR, WORKSHOP_FILE) if BOT_DATA_DIR else WORKSHOP_FILE
+)
+_SETTINGS_VOLUME_MANAGED = bool(BOT_DATA_DIR)
+
+
+class _SettingsBootstrapped:
+    """One-shot guard so the seed copy runs at most once per process."""
+
+    done = False
+
+
+def _bootstrap_settings_file() -> None:
+    """Seed ``_SETTINGS_PATH`` with the repo snapshot if it does not exist yet.
+
+    Runs once. Only matters when ``BOT_DATA_DIR`` points at a persistent disk:
+    the committed ``workshops.json`` is copied in so existing operators keep
+    their defaults after the first deploy.
+    """
+    if _SettingsBootstrapped.done:
+        return
+    _SettingsBootstrapped.done = True
+
+    if os.path.exists(_SETTINGS_PATH):
+        return
+    if not _SETTINGS_VOLUME_MANAGED:
+        return
+
+    seed = os.path.join(os.path.dirname(os.path.abspath(__file__)), WORKSHOP_FILE)
+    try:
+        os.makedirs(os.path.dirname(_SETTINGS_PATH), exist_ok=True)
+        if os.path.exists(seed):
+            with open(seed, "r", encoding="utf-8") as src, \
+                    open(_SETTINGS_PATH, "w", encoding="utf-8") as dst:
+                dst.write(src.read())
+            logging.info(f"[SETTINGS] Seeded {_SETTINGS_PATH} from repo snapshot.")
+        else:
+            with open(_SETTINGS_PATH, "w", encoding="utf-8") as dst:
+                dst.write("{}")
+            logging.warning(f"[SETTINGS] No seed file found; created empty {_SETTINGS_PATH}.")
+    except Exception as e:
+        logging.error(f"[SETTINGS] Could not bootstrap {_SETTINGS_PATH}: {e}")
+
+
 def _load_settings() -> dict:
-    if os.path.exists(WORKSHOP_FILE):
+    _bootstrap_settings_file()
+    if os.path.exists(_SETTINGS_PATH):
         try:
-            with open(WORKSHOP_FILE, "r", encoding="utf-8") as f:
+            with open(_SETTINGS_PATH, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception as e:
-            logging.error(f"Error reading {WORKSHOP_FILE}: {e}")
+            logging.error(f"Error reading {_SETTINGS_PATH}: {e}")
     return {}
 
+
 def _save_settings(data: dict):
+    """Write settings atomically: temp file + os.replace avoids truncating the
+    store when the target directory is missing (container deploys) or the
+    process dies mid-write.
+    """
+    tmp_path = f"{_SETTINGS_PATH}.tmp"
     try:
-        with open(WORKSHOP_FILE, "w", encoding="utf-8") as f:
+        _bootstrap_settings_file()
+        parent = os.path.dirname(_SETTINGS_PATH)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, _SETTINGS_PATH)
     except Exception as e:
-        logging.error(f"Error writing to {WORKSHOP_FILE}: {e}")
+        logging.error(f"Error writing to {_SETTINGS_PATH}: {e}")
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+
 
 # ── Workshop (Xưởng) ──────────────────────────
 def save_user_workshop(user_id: int, workshop: str, context: Optional[ContextTypes.DEFAULT_TYPE] = None):
@@ -2776,9 +2863,166 @@ async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> No
     logging.error("[BOT] Unhandled exception", exc_info=error)
 
 
+# ═════════════════════════════════════════════
+# Deployment helpers: reachability probe + keep-alive endpoint
+# ═════════════════════════════════════════════
+TELEGRAM_API_ROOT = "https://api.telegram.org"
+
+
+def check_telegram_reachable(timeout: float = 10.0) -> bool:
+    """Best-effort one-shot TCP/HTTP probe used only to produce a clear log line.
+
+    A True result does not guarantee ``getUpdates`` will work, but a False result
+    almost always means TCP to Telegram is blocked (ISP/firewall) — which
+    otherwise surfaces as a wall of ``httpx.ConnectTimeout`` tracebacks.
+    """
+    try:
+        httpx.get(TELEGRAM_API_ROOT, timeout=timeout)
+        return True
+    except Exception as exc:
+        logging.error(
+            "[BOT] Cannot reach %s (%s). Outbound TCP 443 to Telegram is blocked "
+            "— enable a VPN / set TELEGRAM_PROXY, or deploy on a host with free "
+            "outbound access (e.g. Render).",
+            TELEGRAM_API_ROOT,
+            type(exc).__name__,
+        )
+        return False
+
+
+async def _keepalive_handler(application):
+    """Health payload for uptime pingers (Cloudflare Worker cron, etc.).
+
+    Returns ``(body, status_code)``. Reports 200 only once Telegram polling is
+    actually running, so a pinger does not mark the instance healthy while it is
+    still booting.
+    """
+    bot_ready = bool(application is not None and getattr(application, "running", False))
+    body = {
+        "service": "equipment-ocr-bot",
+        "status": "healthy" if bot_ready else "starting",
+        "telegram_polling": bot_ready,
+        "settings_file": os.path.abspath(_SETTINGS_PATH),
+    }
+    return body, (200 if bot_ready else 503)
+
+
+def _build_keepalive_app(application):
+    """Tiny ASGI app (no web framework addition beyond uvicorn/starlette deps).
+
+    Implements exactly what an uptime pinger needs: ``GET /`` and ``GET /health``.
+    """
+    import json
+
+    async def asgi_app(scope, receive, send):
+        if scope["type"] != "http":
+            return
+        path = scope.get("path", "/")
+        if path in ("/", "/health"):
+            body, status = await _keepalive_handler(application)
+        else:
+            body, status = {"error": "not found"}, 404
+
+        payload = json.dumps(body).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": status,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(payload)).encode()),
+            ],
+        })
+        await send({"type": "http.response.body", "body": payload})
+
+    return asgi_app
+
+
+async def _start_keepalive_server(application) -> None:
+    """Serve the keep-alive endpoint on ``$PORT`` in a background task."""
+    try:
+        import uvicorn
+    except ImportError as exc:  # never block the bot on a missing dep
+        logging.warning(f"[KEEPALIVE] uvicorn unavailable, keep-alive disabled: {exc}")
+        return
+
+    config = uvicorn.Config(
+        _build_keepalive_app(application),
+        host=KEEPALIVE_HOST,
+        port=KEEPALIVE_PORT,
+        log_level="warning",
+        access_log=False,
+        lifespan="off",
+    )
+    server = uvicorn.Server(config)
+    server.install_signal_handlers = lambda: None  # PTB owns the signal handlers
+
+    task = asyncio.create_task(server.serve(), name="keepalive-server")
+    application.bot_data["_keepalive_server"] = server
+    application.bot_data["_keepalive_task"] = task
+
+    # Give the listener a moment; report the outcome instead of failing silently.
+    for _ in range(50):
+        if getattr(server, "started", False):
+            logging.info(
+                f"[KEEPALIVE] Listening on http://{KEEPALIVE_HOST}:{KEEPALIVE_PORT}/health"
+            )
+            return
+        if task.done():
+            exc = task.exception()
+            logging.warning(f"[KEEPALIVE] Server stopped early: {exc}")
+            return
+        await asyncio.sleep(0.1)
+    logging.warning("[KEEPALIVE] Server did not report 'started' within 5s.")
+
+
+async def _stop_keepalive_server(application) -> None:
+    server = application.bot_data.pop("_keepalive_server", None)
+    task = application.bot_data.pop("_keepalive_task", None)
+    if server is not None:
+        server.should_exit = True
+    if task is not None:
+        try:
+            await asyncio.wait_for(task, timeout=5)
+        except Exception:
+            task.cancel()
+
+
+
+async def _post_init(application) -> None:
+    """PTB hook: runs after ``initialize()`` succeeded and before polling starts."""
+    _bootstrap_settings_file()
+    logging.info(f"[SETTINGS] User settings store: {os.path.abspath(_SETTINGS_PATH)}")
+    if TELEGRAM_PROXY:
+        logging.info(f"[BOT] Using outbound proxy for Telegram: {TELEGRAM_PROXY}")
+    await _start_keepalive_server(application)
+
+
+async def _post_shutdown(application) -> None:
+    await _stop_keepalive_server(application)
+
 
 if __name__ == "__main__":
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    if not BOT_TOKEN:
+        raise SystemExit(
+            "TELEGRAM_BOT_TOKEN is not set. Add it to .env (local) or to the "
+            "service's environment variables (Render) before starting the bot."
+        )
+
+    # ── Startup diagnostics: one clear log line instead of a traceback wall ──
+    if not check_telegram_reachable():
+        raise SystemExit(
+            "Aborting startup: Telegram API is unreachable from this machine. "
+            "See the [BOT] error above."
+        )
+
+    builder = ApplicationBuilder().token(BOT_TOKEN)
+    if TELEGRAM_PROXY:
+        # Telegram-only proxy. Do NOT export HTTPS_PROXY globally — that would
+        # also reroute Gemini/Google and localhost API calls.
+        telegram_proxy = httpx.Proxy(TELEGRAM_PROXY)
+        builder = builder.proxy(telegram_proxy).get_updates_proxy(telegram_proxy)
+    app = builder.post_init(_post_init).post_shutdown(_post_shutdown).build()
+
 
     # ── Priority group -1: intercept multi-image photos BEFORE conv_handler ──
     app.add_handler(
@@ -2833,4 +3077,12 @@ if __name__ == "__main__":
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_unexpected_text))
 
     logging.info(f"Bot running | Paddle: {PADDLE_ENDPOINT if PADDLE_ENABLED else 'disabled (no credentials)'} | Gemini: {GEMINI_ENDPOINT}")
-    app.run_polling()
+    app.run_polling(
+        # A container/deploy host may take a few seconds before outbound DNS and
+        # routing settle. The default (bootstrap_retries=0) aborts immediately
+        # with "Failed run number 0 of 0"; retry instead of dying.
+        bootstrap_retries=10,
+        # Never drop queued updates: an operator photo sent while the bot was
+        # restarting must still be parsed once polling resumes.
+        drop_pending_updates=False,
+    )
