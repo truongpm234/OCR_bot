@@ -14,6 +14,9 @@ ENV/
 .idea/
 .vscode/
 
+# Wrangler/Cloudflare Worker build output (cloudflare/)
+cloudflare/.wrangler/
+
 # Project caches
 .pytest_cache/
 .mypy_cache/

@@ -758,13 +758,28 @@ The bot now probes `https://api.telegram.org` at startup and prints one actionab
 5. Verify:
    - `https://equipment-ocr-api.onrender.com/health` → HTTP 200 (`status` is `degraded` only if Paddle is missing, which is expected).
    - Bot service logs show `[SETTINGS]`, `[KEEPALIVE] Listening on ...` and `Bot running | Paddle: disabled ...`, with **no** `ConnectTimeout`.
+   - Offline pre-flight checks (no deploy needed):
+     ```bash
+     python scratch/validate_render_yaml.py            # schema + env/model/plan contract
+     python scratch/validate_render_yaml_negative.py   # proves the validator still catches regressions
+     ```
 6. **Stop any local bot** before using the deployed one — two pollers on the same token produce `409 Conflict`:
    ```bash
    python scratch/kill_bots.py --kill --bots-only
    ```
 
 #### How the two services talk to each other
-`API_BASE_URL` on the bot service is `http://equipment-ocr-api:8000` — the **Render private network** hostname, so photo uploads never leave Render's internal network (no public bandwidth, no extra latency). If you rename the service, update this value.
+`API_BASE_URL` on the bot service is **`https://equipment-ocr-api.onrender.com`** — the public URL. Do *not* use the internal hostname (`http://equipment-ocr-api:8000`): a **Free** web service can *send* private-network requests but **cannot receive them**, so the bot gets a `ConnectError` on every photo. Keep the value in sync with the hostname Render actually assigned to the API service (Dashboard → service → the `…onrender.com` link at the top).
+
+#### Secrets are created empty — you must paste them
+`sync: false` in `render.yaml` means "Render creates this variable with **no value** and asks for it in the Dashboard". If the prompt is skipped, both services boot with `""` and fail:
+
+| Service | Log line | Meaning |
+|---|---|---|
+| `equipment-ocr-api` | `ValueError: Configuration validation failed. At least one OCR engine must be configured.` | every `GEMINI_API_KEY*` is empty |
+| `equipment-ocr-bot` | `TELEGRAM_BOT_TOKEN is not set. …` | the token is empty |
+
+Fix it after the fact without re-applying the Blueprint: **service → Environment → click the masked row → paste the value → Save** (the service restarts on its own). If you filled the `equipment-ocr-secrets` group instead, press **Update** on each linked service — group edits are not pushed automatically.
 
 #### `workshops.json` persistence
 `workshops.json` is **committed to the repository** (it holds only Telegram user-id → workshop/location defaults, no secrets), so the bot restores existing preferences on every deploy. Runtime changes are written back with an atomic temp-file + `os.replace`, which also fixes the previous behaviour where a missing target directory silently discarded the write.

@@ -78,6 +78,75 @@ def main() -> int:
         failures += len(duplicates)
         print(f"[DUPLICATE SERVICE] {sorted(duplicates)}")
 
+    # --- Cross-service contract checks (runtime failures, not schema ones) ---
+    #
+    # 1. The bot forwards photos to API_BASE_URL. Free web services cannot
+    #    RECEIVE private-network traffic (render.com/docs/free), so an internal
+    #    "http://<service>:<port>" value only fails after deploy, with
+    #    ConnectError on every photo. A bare docker-style hostname (no dot in the
+    #    host part) is the same mistake.
+    # 2. GEMINI_MODEL_n must be identical on both services AND match initbot's
+    #    fallback; otherwise a key-less engine advertises a model the backend
+    #    does not serve.
+    #
+    # Example: .venv\\Scripts\\python.exe scratch/validate_render_yaml.py
+    def env_map(svc):
+        return {(ev.get("key") or ""): ev.get("value") for ev in (svc.get("envVars") or [])}
+
+    for si, svc in enumerate(doc.get("services", [])):
+        env = env_map(svc)
+        base = env.get("API_BASE_URL")
+        if base:
+            host = base.split("//", 1)[-1].split("/", 1)[0].split(":", 1)[0]
+            internal = "." not in host
+            targets_free = any(
+                svc.get("plan") == "free" for svc in doc.get("services", [])
+            )
+            if internal and targets_free:
+                failures += 1
+                print(
+                    f"[ENV ERROR] services[{si}] ({svc.get('name')}) API_BASE_URL="
+                    f"{base} points at the private network, but a Free web service "
+                    f"cannot receive private traffic -> use "
+                    f"https://<service-name>.onrender.com"
+                )
+        if svc.get("plan") == "free" and svc.get("type") != "web":
+            failures += 1
+            print(
+                f"[PLAN ERROR] services[{si}] ({svc.get('name')}) plan 'free' is only "
+                f"available for 'web' services, got '{svc.get('type')}'"
+            )
+
+    # GEMINI_MODEL parity, using initbot.py's own defaults as the source of truth.
+    import re
+
+    init_src = (ROOT / "initbot.py").read_text(encoding="utf-8")
+    defaults = dict(
+        re.findall(
+            r'^(GEMINI_MODEL(?:_[2-5])?)\s*=\s*os\.getenv\(\s*"[^"]+"\s*,\s*"([^"]+)"',
+            init_src,
+            re.MULTILINE,
+        )
+    )
+    if defaults:
+        per_service = {
+            s.get("name"): env_map(s) for s in doc.get("services", []) if env_map(s)
+        }
+        for model_key, fallback in defaults.items():
+            pinned = {
+                name: env[model_key]
+                for name, env in per_service.items()
+                if env.get(model_key)
+            }
+            if len(set(pinned.values())) > 1:
+                failures += 1
+                print(f"[MODEL ERROR] {model_key} differs per service: {pinned}")
+            elif pinned and fallback not in pinned.values():
+                print(
+                    f"[WARN] {model_key}={set(pinned.values())} overrides initbot "
+                    f"default '{fallback}' (OK if intentional and identical everywhere)"
+                )
+
     print(f"Services: {names}")
     print(f"Env groups: {[g.get('name') for g in doc.get('envVarGroups', []) or []]}")
 

@@ -4,14 +4,22 @@ services:
   #     Free tier: spins down after ~15 min idle -> keep alive with a Cloudflare
   #     Worker cron (see README §15.6).
   #
-  #  NOTE ON SECRETS
+  #  NOTE ON SECRETS (read before the first deploy)
   #  `sync: false` = the value is NOT stored in this file; Render asks for it in
   #  the Dashboard at deploy time (this is the correct marker for secrets).
   #  `sync: true` is ONLY valid when the variable comes from an Environment
   #  Group (`fromGroup:`), otherwise Render rejects the Blueprint with
   #  "envVars[N] must be from group or have a key and value".
-  #  The per-service keys below are also linked to the `equipment-ocr-secrets`
-  #  group declared at the bottom, so you only paste each secret once.
+  #
+  #  IMPORTANT: a `sync: false` variable is created EMPTY. If the Dashboard
+  #  prompt is skipped the service boots with "" and dies with
+  #    API -> ValueError: At least one OCR engine must be configured
+  #    BOT -> TELEGRAM_BOT_TOKEN is not set
+  #  Fix at any time without re-applying the Blueprint:
+  #    service -> Environment -> click the masked row -> paste value -> Save.
+  #  The `equipment-ocr-secrets` group at the bottom is the one-place-to-paste
+  #  alternative; after editing a group value press "Update" on each linked
+  #  service (group values are not pushed automatically).
   # ───────────────────────────────────────────────────────────────────────────
   - type: web
     name: equipment-ocr-api
@@ -30,8 +38,11 @@ services:
         value: "gemini-3.5-flash-lite"
       - key: GEMINI_API_KEY_2
         sync: false
+      # Must equal `GEMINI_MODEL_2`'s default in initbot.py (gemini-3.6-flash):
+      # pinning a *different* model here while the key is empty leaves engine 2
+      # advertising a model this service can never serve.
       - key: GEMINI_MODEL_2
-        value: "gemini-3.5-flash-lite"
+        value: "gemini-3.6-flash"
       - key: GEMINI_API_KEY_3
         sync: false
       - key: GEMINI_MODEL_3
@@ -84,9 +95,13 @@ services:
       # Bot username WITHOUT @. Required for the QR deep link / QRCODE cell.
       - key: TELEGRAM_BOT_USERNAME
         sync: false
-      # --- Backend the bot forwards photos to (Render private network URL) ---
+      # --- Backend the bot forwards photos to ---
+      # MUST be the public URL: a Free web service cannot RECEIVE private
+      # network traffic (render.com/docs/free), so http://equipment-ocr-api:8000
+      # is unreachable from here and every photo would fail with ConnectError.
+      # Replace with the hostname Render assigned if it is not this exact one.
       - key: API_BASE_URL
-        value: http://equipment-ocr-api:8000
+        value: https://equipment-ocr-api.onrender.com
       # --- Google Sheets (the bot writes rows itself) ---
       - key: GOOGLE_SHEETS_CREDENTIALS_JSON
         sync: false
@@ -112,7 +127,7 @@ services:
       - key: GEMINI_MODEL
         value: "gemini-3.5-flash-lite"
       - key: GEMINI_MODEL_2
-        value: "gemini-3.5-flash-lite"
+        value: "gemini-3.6-flash"
       - key: GEMINI_MODEL_3
         value: "gemini-3.6-flash"
       - key: GEMINI_MODEL_4
@@ -129,8 +144,14 @@ services:
 
 # ───────────────────────────────────────────────────────────────────────────
 #  Shared secrets, entered ONCE in the Dashboard.
-#  Render links this group to both services on the first sync. Afterwards, edit
-#  values under Environment → Environment Groups → equipment-ocr-secrets.
+#  Render creates this group on the first sync but with EMPTY values (`sync:
+#  false` never carries a value). Paste them under
+#  Environment → Environment Groups → equipment-ocr-secrets, then press
+#  "Update" on each linked service so it picks the values up.
+#
+#  These keys are listed here ONLY to pre-create + share them. If you always
+#  fill the per-service rows instead, this group can be deleted from the file
+#  and from the Dashboard without affecting either service.
 # ───────────────────────────────────────────────────────────────────────────
 envVarGroups:
   - name: equipment-ocr-secrets
