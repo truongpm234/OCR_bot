@@ -2,45 +2,52 @@ services:
   # ───────────────────────────────────────────────────────────────────────────
   #  1. FastAPI OCR backend (public HTTPS). Only Gemini — PaddleOCR is not used.
   #     Free tier: spins down after ~15 min idle -> keep alive with a Cloudflare
-  #     Worker cron (see README §15.6). First request after a spin-down needs
-  #     Telegram's 55 s client budget, which the bot's httpx timeout covers.
+  #     Worker cron (see README §15.6).
+  #
+  #  NOTE ON SECRETS
+  #  `sync: false` = the value is NOT stored in this file; Render asks for it in
+  #  the Dashboard at deploy time (this is the correct marker for secrets).
+  #  `sync: true` is ONLY valid when the variable comes from an Environment
+  #  Group (`fromGroup:`), otherwise Render rejects the Blueprint with
+  #  "envVars[N] must be from group or have a key and value".
+  #  The per-service keys below are also linked to the `equipment-ocr-secrets`
+  #  group declared at the bottom, so you only paste each secret once.
   # ───────────────────────────────────────────────────────────────────────────
   - type: web
     name: equipment-ocr-api
     runtime: python
     plan: free
     region: singapore
-    branch: feat/qr-codes-and-key-rotation
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
-      # Gemini key rotation (1..5). Keys 3-5 are optional; leave them empty and
-      # they are simply skipped (see app/config/__init__.py).
+      # Gemini key rotation (1..5). Keys 3-5 are optional: leave them empty in
+      # the Dashboard and they are skipped (see app/config/__init__.py).
       - key: GEMINI_API_KEY
-        sync: true
+        sync: false
       - key: GEMINI_MODEL
         value: "gemini-3.5-flash-lite"
       - key: GEMINI_API_KEY_2
-        sync: true
+        sync: false
       - key: GEMINI_MODEL_2
         value: "gemini-3.5-flash-lite"
       - key: GEMINI_API_KEY_3
-        sync: true
+        sync: false
       - key: GEMINI_MODEL_3
         value: "gemini-3.6-flash"
       - key: GEMINI_API_KEY_4
-        sync: true
+        sync: false
       - key: GEMINI_MODEL_4
         value: "gemini-3.6-flash"
       - key: GEMINI_API_KEY_5
-        sync: true
+        sync: false
       - key: GEMINI_MODEL_5
         value: "gemini-3.6-flash"
       # Google Sheets: no credentials.json on Render (git-ignored), so the
       # service-account JSON must be supplied as a single-line env var.
       - key: GOOGLE_SHEETS_CREDENTIALS_JSON
-        sync: true
+        sync: false
       - key: GOOGLE_SHEETS_NAME
         value: "OCR_EQ_PARSER"
       - key: GOOGLE_SHEETS_TAB_INDEX
@@ -57,8 +64,8 @@ services:
   #     Free web services are suspended when traffic stops, which kills the
   #     poller, so this runs as a `web` service WITH the built-in /health
   #     keep-alive endpoint (see initbot.py) that a Cloudflare Worker cron hits
-  #     every 5 minutes. An "always-on" worker would cost $7/mo; this keeps the
-  #     whole stack on the free tier.
+  #     every 14 min 30 s. An "always-on" worker would cost $7/mo; this keeps
+  #     the whole stack on the free tier.
   #     NOTE: only ONE instance may poll a given TELEGRAM_BOT_TOKEN, otherwise
   #     Telegram returns 409 Conflict. Stop any local initbot.py first.
   # ───────────────────────────────────────────────────────────────────────────
@@ -67,23 +74,22 @@ services:
     runtime: python
     plan: free
     region: singapore
-    branch: feat/qr-codes-and-key-rotation
     buildCommand: pip install -r requirements.txt
     startCommand: python initbot.py
     healthCheckPath: /health
     envVars:
       # --- Telegram (required) ---
       - key: TELEGRAM_BOT_TOKEN
-        sync: true
+        sync: false
       # Bot username WITHOUT @. Required for the QR deep link / QRCODE cell.
       - key: TELEGRAM_BOT_USERNAME
-        sync: true
+        sync: false
       # --- Backend the bot forwards photos to (Render private network URL) ---
       - key: API_BASE_URL
         value: http://equipment-ocr-api:8000
       # --- Google Sheets (the bot writes rows itself) ---
       - key: GOOGLE_SHEETS_CREDENTIALS_JSON
-        sync: true
+        sync: false
       - key: GOOGLE_SHEETS_NAME
         value: "OCR_EQ_PARSER"
       - key: GOOGLE_SHEETS_TAB_INDEX
@@ -116,6 +122,35 @@ services:
       # --- Optional: only needed if this host cannot reach Telegram directly ---
       - key: TELEGRAM_PROXY
         value: ""
+      # --- Optional: mount a disk and point BOT_DATA_DIR at it to persist
+      #     runtime workshops.json changes across redeploys ---
+      # - key: BOT_DATA_DIR
+      #   value: /var/data
+
+# ───────────────────────────────────────────────────────────────────────────
+#  Shared secrets, entered ONCE in the Dashboard.
+#  Render links this group to both services on the first sync. Afterwards, edit
+#  values under Environment → Environment Groups → equipment-ocr-secrets.
+# ───────────────────────────────────────────────────────────────────────────
+envVarGroups:
+  - name: equipment-ocr-secrets
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_BOT_USERNAME
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY_2
+        sync: false
+      - key: GEMINI_API_KEY_3
+        sync: false
+      - key: GEMINI_API_KEY_4
+        sync: false
+      - key: GEMINI_API_KEY_5
+        sync: false
+      - key: GOOGLE_SHEETS_CREDENTIALS_JSON
+        sync: false
 
 
 
