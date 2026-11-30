@@ -874,7 +874,7 @@ The Worker lives in [cloudflare/](cloudflare/): [`worker.js`](cloudflare/worker.
 cd cloudflare
 wrangler deploy
 ```
-`wrangler.toml` already contains `triggers = { crons = ["*/1 * * * *"] }` — one trigger per minute. The handler only performs a **real ping when `Date.now()/1000 % 870 < 60`**, i.e. exactly every **14 min 30 s**. Plain cron syntax cannot express 14.5 minutes (and `*/15` drifts relative to Render's idle timer), which is why the gate lives in code.
+`wrangler.toml` already contains `triggers = { crons = ["*/1 * * * *"] }` — one trigger per minute. The handler only performs a **real ping when `Date.now()/1000 % PING_INTERVAL_SECONDS < 60`** (870 s = 14 min 30 s), i.e. exactly every **14 min 30 s**. Plain cron syntax cannot express 14.5 minutes (and `*/15` drifts relative to Render's idle timer), which is why the gate lives in code.
 
 Request budget: 1,440 cron invocations/day + ~103 real pings × 2 services ≈ **1,646/day**, against the free Workers allowance of **100,000/day** and **5 Cron Triggers per account**.
 
@@ -883,9 +883,17 @@ Replace the domains with those Render assigned to your two services:
 ```bash
 wrangler secret put RENDER_BOT_URL     # https://equipment-ocr-bot.onrender.com
 wrangler secret put RENDER_API_URL     # https://equipment-ocr-api.onrender.com
-wrangler secret put PING_SECRET        # optional; sent as the X-Ping-Secret header
 ```
-`wrangler.toml` also pins `HEALTH_PATH = "/health"` and `PING_INTERVAL_SECONDS = "870"`.
+Optional:
+```bash
+wrangler secret put PING_INTERVAL_SECONDS   # e.g. 870 — leave unset to use the wrangler.toml value
+wrangler secret put PING_SECRET             # sent as X-Ping-Secret; the Render services do not check it
+```
+> Only **one** of `wrangler secret put X` **or** `[vars] X` should exist for a given key: the dashboard value wins, and a plain-text `[vars]` entry overrides nothing but makes the real value visible in the repo. `RENDER_BOT_URL`/`RENDER_API_URL` are secrets because they tie the Worker to your deployment.
+>
+> There is **no** free custom subdomain per Worker on the Workers Free plan; your Worker URL is `https://ocr-bot-keepalive.<your-subdomain>.workers.dev`. Anyone with that URL can trigger an immediate ping (the `fetch` handler always pings) — that is harmless, it only spends your own request quota.
+
+`wrangler.toml` pins `HEALTH_PATH = "/health"` and `PING_INTERVAL_SECONDS = "870"` (read from `env`, so a dashboard value overrides it; unparsable or out-of-range values fall back to 870).
 
 ##### Step 5 — Verify
 1. Open `https://ocr-bot-keepalive.<your-subdomain>.workers.dev/` in a browser. The `fetch` handler pings both services immediately and returns a JSON report:

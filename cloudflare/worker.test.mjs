@@ -100,10 +100,36 @@ try {
 const empty = await worker.fetch(new Request("https://w.dev/"), {});
 assert.deepEqual(JSON.parse(await empty.text()).results, []);
 
+// --- 7. PING_INTERVAL_SECONDS from the environment actually gates the pings
+// Regression guard: the interval used to be a hardcoded constant, so changing
+// the variable in the Cloudflare dashboard silently did nothing.
+const gatedEnv = { ...env, PING_INTERVAL_SECONDS: "300" };
+assert.equal(gatedEnv.PING_INTERVAL_SECONDS, "300");
+
+calls = [];
+stubFetch(okResponse);
+Date.now = () => 300_000 + 5_000; // 5s into a 300s bucket -> due
+await worker.scheduled({}, gatedEnv, { waitUntil: (p) => p });
+assert.equal(calls.length, 2, "env interval 300 must be honoured (due)");
+
+calls = [];
+Date.now = () => 870_000 + 5_000; // due for 870, NOT due for 300
+await worker.scheduled({}, gatedEnv, { waitUntil: (p) => p });
+assert.equal(calls.length, 0, "env interval 300 must be honoured (not due)");
+
+// Unparsable / out-of-range values fall back to 870 rather than disabling pings.
+for (const bad of ["", "abc", "-5", "0", "100000", undefined]) {
+  calls = [];
+  stubFetch(okResponse);
+  Date.now = () => 870_000 + 5_000;
+  await worker.scheduled({}, { ...env, PING_INTERVAL_SECONDS: bad }, { waitUntil: (p) => p });
+  assert.equal(calls.length, 2, `interval ${JSON.stringify(bad)} must fall back to 870`);
+}
+
 globalThis.fetch = realFetch;
 Date.now = realNow;
 console.log(
   "PASS worker: 14m30s gating, URL normalisation, both targets, 503 retry, " +
-  "failure reporting, empty config"
+  "failure reporting, empty config, env-driven interval"
 );
 
