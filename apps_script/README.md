@@ -89,9 +89,24 @@ Bấm **Triển khai** → **Tuỳ chọn triển khai mới**:
 > bot là service account, không có Google session để đăng nhập.
 >
 > ⚠️ Dùng URL `/exec`, **không** dùng `/dev`.
+>
+> ⚠️ **Mỗi lần đổi quyền hoặc tạo phiên bản mới, URL sẽ đổi.** URL cũ trả 403
+> hoặc trả code cũ. Luôn copy lại URL ở màn hình "Đã cập nhật thành công hoạt
+> động triển khai" và cập nhật `LABEL_APPSCRIPT_URL`.
 
 Bấm **Triển khai**, rồi **copy URL ứng dụng web**
 (dạng `https://script.google.com/macros/s/AKfy.../exec`).
+
+**Đối chiếu nhanh:** dán URL vào trình duyệt ẩn danh. JSON trả về phải có
+**3 trường** `spreadsheet`, `tab`, `column`:
+
+```json
+{"ok":true,"message":"Apps Script image endpoint is alive",
+ "spreadsheet":"OCR_EQ_PARSER","tab":"Trang tính 1","column":8}
+```
+
+Nếu chỉ có `{"ok":true,"message":"..."}` → deployment đang chạy **phiên bản
+cũ**, quay lại mục *Cập nhật code sau này* bên dưới.
 
 ### 6. Cấu hình bot
 
@@ -101,6 +116,30 @@ Bấm **Triển khai**, rồi **copy URL ứng dụng web**
 |---|---|
 | `LABEL_APPSCRIPT_URL` | URL ở bước 5 |
 | `LABEL_APPSCRIPT_SECRET` | `Fq0UnYZ4SVlWbWyMPHnaOb6w5LYiCQ2-CLJo5MBykZU` |
+
+## Cập nhật code sau này
+
+Sửa `.gs` xong **chưa đủ** — phải tạo phiên bản mới và deploy lại, nếu không
+Google vẫn chạy code cũ. Đây là lỗi đã gặp thật (`TypeError: ... setImage is
+not a function` dù editor đã có code mới).
+
+1. Dán code mới vào editor → **Ctrl+S**
+2. **Triển khai** → **Quản lý triển khai**
+3. Bấm **bút chì ✏️** ở deployment đang dùng
+4. Ô **Phiên bản** → chọn **"Phiên bản mới"** ← bỏ qua ô này là hỏng
+5. Giữ nguyên **Thực thi dưới dạng: Tôi** và **Người có quyền truy cập: Bất kỳ ai**
+6. **Triển khai** → màn hình "Đã cập nhật thành công hoạt động triển khai"
+7. **Copy URL mới** (ID triển khai đổi → URL đổi) → cập nhật
+   `LABEL_APPSCRIPT_URL` ở `.env` và trên Render → restart bot
+
+> Cách chắc chắn nhất để biết đã ăn chưa: dán URL vào trình duyệt ẩn danh. Nếu
+> JSON **thiếu** `spreadsheet`/`tab`/`column` thì vẫn là code cũ.
+
+Chạy chẩn đoán để kiểm tra tự động cả 3 bước:
+
+```powershell
+.venv\Scripts\python.exe apps_script\probe_endpoint.py
+```
 
 **Ở máy local** (`.env`):
 

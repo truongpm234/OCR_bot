@@ -1,12 +1,13 @@
-"""Tests for the optional NOTE step that runs just before a save.
+"""Tests for the optional NOTE field (sheet column G).
 
-Operator requirement: "thêm field nhập note trước khi save vào sheet nhưng khi
-nào người dùng chọn ghi Note thì mới cần ghi note, không chọn thì để trống".
+Operator requirement: "sửa code để Cột thông tin Note không cần hiện confirm sau
+khi nhấn Lưu mà nó sẽ là 1 trong các option lựa chọn như các field khác ... nếu
+không mặc định giữ nguyên và không cần bước confirm field này khi lưu lên sheet".
 
 So the three things that must hold are:
 
-1. The save **waits** for the NOTE answer — nothing is written to the sheet
-   before the operator has chosen.
+1. Saving never stops for a NOTE question — NOTE is one more entry in the field
+   menu instead (:func:`initbot._show_field_picker`).
 2. Skipping stores an empty string, so column G is genuinely blank (not the
    string "None", not a placeholder that would look like real data).
 3. A typed note is normalised (one line, capped) and reaches ``kv["note"]``,
@@ -87,25 +88,30 @@ KV = {
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# The step exists and pauses the save
+# NOTE is no longer a mandatory step before saving
 # ─────────────────────────────────────────────────────────────────────────────
-def test_offer_note_returns_waiting_state_without_saving():
-    ctx = _Context(dict(KV))
-    query = _Query()
+def test_save_does_not_pause_for_a_note():
+    """Pressing "Lưu" writes the row immediately, note or no note.
 
-    state = asyncio.run(initbot._save_ocr_data(query, ctx, "TELEGRAM_CONFIRM"))
-
-    assert state == initbot.ENTER_NOTE, "the save must pause for the NOTE answer"
-    assert ctx.user_data.get(initbot._NOTE_ASKED) is True
-    # Nothing was written: no save confirmation was sent yet.
-    assert not any("Google Sheets" in t and "Đang lưu" in t for t, _ in query.edits)
-
-
-def test_offer_note_offers_skip_and_write():
+    The note is offered as one more choice in the field menu, so an operator
+    with nothing to say must never be interrupted by a NOTE prompt.
+    """
     ctx = _Context(dict(KV))
     query = _Query()
 
     asyncio.run(initbot._save_ocr_data(query, ctx, "TELEGRAM_CONFIRM"))
+
+    # The step is gone: `_offer_note` / `_NOTE_ASKED` are not involved at all.
+    assert ctx.user_data.get(initbot._NOTE_ASKED) is None
+    # The save proceeded: the "Đang lưu" status message was shown.
+    assert any("Đang lưu" in t for t, _ in query.edits)
+
+
+def test_note_question_still_offers_skip_and_write():
+    """The standalone NOTE prompt (reused by the menu) keeps both choices."""
+    ctx = _Context(dict(KV))
+
+    asyncio.run(initbot._offer_note(ctx, chat_id=42))
 
     _text, kwargs = ctx.user_data["_sent"][-1]
     buttons = [

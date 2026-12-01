@@ -83,7 +83,7 @@ The save path distinguishes exactly three outcomes, and every call site handles 
 Guarantees enforced by `tests/test_sheet_write_contract.py`:
 - Duplicate detection scans the **whole** sheet (not a 100-row window) and also the current batch.
 - The header is upgraded to 9 columns **in place** and is **never shrunk**.
-- `NOTE` (G) is written empty on insert and **never** touched by the `/f` edit flow (which writes A–F only).
+- `NOTE` (G) is a normal entry in the field menu, so an operator can write or clear it on demand. Pressing "Lưu" **never** stops to ask for one; an untouched note keeps whatever the row already had. The `/f` edit flow writes A–F only, so column G is reached exclusively through that menu entry.
 - `QRCODE` (H) holds `https://t.me/<bot>?start=<Mã MMTB>`, so scanning the sheet itself also works.
 - `NGÀY KIỂM TRA` (I) defaults to today (`dd/mm/yyyy`, factory timezone) on insert and is printed on the label. It is **not** overwritten by the `/f` edit flow, so the operator can back-date it.
 - A label is **only** issued for rows that were actually written.
@@ -91,9 +91,11 @@ Guarantees enforced by `tests/test_sheet_write_contract.py`:
 
 ### Editing Contract
 - Editing one field changes **that field only**. Every other value in the record — including `Trạng thái` and the OCR fields — is carried through untouched.
+- The sheet write follows the same rule: `handle_find_save_confirmation` sends the set of columns the operator actually touched (`user_data["edited_keys"]`, filled by `_mark_edited()`), and `update_row_in_sheet_sync(changed_keys=...)` writes those cells one at a time. Editing `Vị trí` therefore touches **E only**, leaving `TÊN MMTB` byte-identical. (Previously the whole A–F block was rewritten from `kv` on every save, so a column could be re-derived — and appear to change — even though the operator never edited it.) An empty `changed_keys` means nothing was edited and **nothing is written**.
 - Choosing a status in the field menu stores it in the working record **immediately**, so it survives until the "save" button is pressed; no re-choosing is needed.
 - Only `Mã MMTB` and `Vị trí` are upper-cased on input. Machine names, models and notes keep the capitalisation the operator typed.
 - The field menu's own index decides which field a callback writes to. (Previously a stale sequential cursor was used, so choosing a status from the menu could overwrite `Vị trí`.)
+- A note typed as plain text has no `CallbackQuery`, so the save resumes through `_MessageShim`, which exposes `message`, `from_user` and `edit_message_text`. `from_user` is borrowed from the update (or the message) and falls back to an `id = 0` stub, so a successful write is never reported as an `AttributeError`.
 
 ### QR Payload
 ```
