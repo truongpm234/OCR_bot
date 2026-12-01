@@ -34,27 +34,30 @@ services:
       # the Dashboard and they are skipped (see app/config/__init__.py).
       - key: GEMINI_API_KEY
         sync: false
+      # All five engines use gemini-3.5-flash-lite. Measured on a real OCR
+      # image (scratch/measure_gemini_tokens.py): 1169 tokens / 1.37s, versus
+      # gemini-3.6-flash at 1915 tokens / 21.8s for the same 47-token answer
+      # (746 of those are "thinking" tokens, billed at the output rate).
+      # gemini-2.5-flash-lite is smaller but returns 404 with this key.
+      # Must match initbot.py's GEMINI_MODEL_* defaults on both services.
       - key: GEMINI_MODEL
         value: "gemini-3.5-flash-lite"
       - key: GEMINI_API_KEY_2
         sync: false
-      # Must equal `GEMINI_MODEL_2`'s default in initbot.py (gemini-3.6-flash):
-      # pinning a *different* model here while the key is empty leaves engine 2
-      # advertising a model this service can never serve.
       - key: GEMINI_MODEL_2
-        value: "gemini-3.6-flash"
+        value: "gemini-3.5-flash-lite"
       - key: GEMINI_API_KEY_3
         sync: false
       - key: GEMINI_MODEL_3
-        value: "gemini-3.6-flash"
+        value: "gemini-3.5-flash-lite"
       - key: GEMINI_API_KEY_4
         sync: false
       - key: GEMINI_MODEL_4
-        value: "gemini-3.6-flash"
+        value: "gemini-3.5-flash-lite"
       - key: GEMINI_API_KEY_5
         sync: false
       - key: GEMINI_MODEL_5
-        value: "gemini-3.6-flash"
+        value: "gemini-3.5-flash-lite"
       # Google Sheets: no credentials.json on Render (git-ignored), so the
       # service-account JSON must be supplied as a single-line env var.
       - key: GOOGLE_SHEETS_CREDENTIALS_JSON
@@ -127,13 +130,13 @@ services:
       - key: GEMINI_MODEL
         value: "gemini-3.5-flash-lite"
       - key: GEMINI_MODEL_2
-        value: "gemini-3.6-flash"
+        value: "gemini-3.5-flash-lite"
       - key: GEMINI_MODEL_3
-        value: "gemini-3.6-flash"
+        value: "gemini-3.5-flash-lite"
       - key: GEMINI_MODEL_4
-        value: "gemini-3.6-flash"
+        value: "gemini-3.5-flash-lite"
       - key: GEMINI_MODEL_5
-        value: "gemini-3.6-flash"
+        value: "gemini-3.5-flash-lite"
       # --- Optional: only needed if this host cannot reach Telegram directly ---
       - key: TELEGRAM_PROXY
         value: ""

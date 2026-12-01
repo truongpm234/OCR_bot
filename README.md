@@ -113,8 +113,8 @@ User: [Sends image of welding machine nameplate]
 Bot: 🖼️ Ảnh đã nhận! Chọn engine OCR để xử lý:
      [ 🔵 Paddle OCR ]
      [ ✨ Gemini gemini-3.5-flash-lite ]
-     [ ✨ Gemini gemini-2.5-flash ]
-     [ ✨ Gemini gemini-3.6-flash ]
+     [ ✨ Gemini gemini-3.5-flash-lite (key 2) ]
+     [ ✨ Gemini gemini-3.5-flash-lite ]
 
 User clicks: [ 🔵 Paddle OCR ]
 
@@ -167,7 +167,7 @@ Bot: ✅ Đã lưu thông tin thiết bị thành công.
   - **PaddleOCR (Baidu AI Studio Cloud API)**: Invokes Baidu's managed PaddleOCR job endpoints (`https://paddleocr.aistudio-app.com/api/v2/ocr/jobs`) running `PaddleOCR-VL-1.6` / `PaddleOCR-VL-1.5`.
     > [!NOTE]
     > This codebase does **not** run local PaddlePaddle/CUDA binaries. All PaddleOCR inference is executed remotely in the cloud via HTTP polling, meaning no local GPU or CUDA setup is needed.
-  - **Google Gemini API**: Multimodal inference via Google's `google-genai` SDK (`gemini-3.5-flash-lite`, `gemini-3.6-flash`, `gemini-3.6-flash`) with structured Pydantic schema validation (`EquipmentOCRResult`) and [tenacity](https://github.com/jd/tenacity) rate-limit retry policies. Supports up to 5 load-balanced / fallback client configurations.
+  - **Google Gemini API**: Multimodal inference via Google's `google-genai` SDK (`gemini-3.5-flash-lite`, `gemini-3.5-flash-lite`, `gemini-3.5-flash-lite`) with structured Pydantic schema validation (`EquipmentOCRResult`) and [tenacity](https://github.com/jd/tenacity) rate-limit retry policies. Supports up to 5 load-balanced / fallback client configurations.
 - **Image Processing**: [Pillow](https://python-pillow.org/) (`PIL`) for MIME/format validation, image downsampling via `LANCZOS` (caps maximum dimension at 1600px), and JPEG re-encoding.
 - **Data Storage & Persistence**:
   - **Google Sheets API**: Primary tabular storage managed via [gspread](https://github.com/burnash/gspread) and [google-auth](https://github.com/googleapis/google-auth-library-python) service accounts.
@@ -307,13 +307,13 @@ Configure your `.env` variables according to the table below:
 | `GEMINI_API_KEY` | Optional* | — | Primary Google Gemini API key | `AIzaSy...` |
 | `GEMINI_MODEL` | No | `gemini-3.5-flash-lite` | Primary Gemini model identifier | `gemini-3.5-flash-lite` |
 | `GEMINI_API_KEY_2` | No | — | Secondary Gemini API key | `AIzaSy...` |
-| `GEMINI_MODEL_2` | No | `gemini-3.6-flash` | Secondary Gemini model identifier | `gemini-3.6-flash` |
+| `GEMINI_MODEL_2` | No | `gemini-3.5-flash-lite` | Secondary Gemini model identifier | `gemini-3.5-flash-lite` |
 | `GEMINI_API_KEY_3` | No | — | Tertiary Gemini API key | `AIzaSy...` |
-| `GEMINI_MODEL_3` | No | `gemini-3.6-flash` | Tertiary Gemini model identifier | `gemini-3.6-flash` |
+| `GEMINI_MODEL_3` | No | `gemini-3.5-flash-lite` | Tertiary Gemini model identifier | `gemini-3.5-flash-lite` |
 | `GEMINI_API_KEY_4` | No | — | 4th Gemini API key | `AIzaSy...` |
-| `GEMINI_MODEL_4` | No | `gemini-3.6-flash` | 4th Gemini model identifier | `gemini-3.6-flash` |
+| `GEMINI_MODEL_4` | No | `gemini-3.5-flash-lite` | 4th Gemini model identifier | `gemini-3.5-flash-lite` |
 | `GEMINI_API_KEY_5` | No | — | 5th Gemini API key | `AIzaSy...` |
-| `GEMINI_MODEL_5` | No | `gemini-3.6-flash` | 5th Gemini model identifier | `gemini-3.6-flash` |
+| `GEMINI_MODEL_5` | No | `gemini-3.5-flash-lite` | 5th Gemini model identifier | `gemini-3.5-flash-lite` |
 | `PORT` | No | `8000` | Port for FastAPI web server | `8000` |
 | `POLL_INTERVAL` | No | `0.5` | Seconds between PaddleOCR polling requests | `0.5` |
 | `MAX_WAIT_SECONDS`| No | `300` | Maximum wait seconds before polling timeout | `300` |

@@ -24,17 +24,17 @@ GEMINI_MODEL_2 = os.getenv("GEMINI_MODEL_2", "gemini-3.5-flash-lite").strip()
 GEMINI_API_KEY_3 = os.getenv("GEMINI_API_KEY_3", "").strip()
 if GEMINI_API_KEY_3.startswith("your_gemini_api_key"):
     GEMINI_API_KEY_3 = ""
-GEMINI_MODEL_3 = os.getenv("GEMINI_MODEL_3", "gemini-3.6-flash").strip()
+GEMINI_MODEL_3 = os.getenv("GEMINI_MODEL_3", "gemini-3.5-flash-lite").strip()
 
 GEMINI_API_KEY_4 = os.getenv("GEMINI_API_KEY_4", "").strip()
 if GEMINI_API_KEY_4.startswith("your_gemini_api_key"):
     GEMINI_API_KEY_4 = ""
-GEMINI_MODEL_4 = os.getenv("GEMINI_MODEL_4", "gemini-3.6-flash").strip()
+GEMINI_MODEL_4 = os.getenv("GEMINI_MODEL_4", "gemini-3.5-flash-lite").strip()
 
 GEMINI_API_KEY_5 = os.getenv("GEMINI_API_KEY_5", "").strip()
 if GEMINI_API_KEY_5.startswith("your_gemini_api_key"):
     GEMINI_API_KEY_5 = ""
-GEMINI_MODEL_5 = os.getenv("GEMINI_MODEL_5", "gemini-3.6-flash").strip()
+GEMINI_MODEL_5 = os.getenv("GEMINI_MODEL_5", "gemini-3.5-flash-lite").strip()
 
 # Google Sheets configurations
 GOOGLE_SHEETS_CREDENTIALS_JSON = os.getenv("GOOGLE_SHEETS_CREDENTIALS_JSON", "").strip()

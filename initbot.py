@@ -57,10 +57,10 @@ load_dotenv()
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-GEMINI_MODEL_2 = os.getenv("GEMINI_MODEL_2", "gemini-3.6-flash").strip()
-GEMINI_MODEL_3 = os.getenv("GEMINI_MODEL_3", "gemini-3.6-flash").strip()
-GEMINI_MODEL_4 = os.getenv("GEMINI_MODEL_4", "gemini-3.6-flash").strip()
-GEMINI_MODEL_5 = os.getenv("GEMINI_MODEL_5", "gemini-3.6-flash").strip()
+GEMINI_MODEL_2 = os.getenv("GEMINI_MODEL_2", "gemini-3.5-flash-lite").strip()
+GEMINI_MODEL_3 = os.getenv("GEMINI_MODEL_3", "gemini-3.5-flash-lite").strip()
+GEMINI_MODEL_4 = os.getenv("GEMINI_MODEL_4", "gemini-3.5-flash-lite").strip()
+GEMINI_MODEL_5 = os.getenv("GEMINI_MODEL_5", "gemini-3.5-flash-lite").strip()
 
 # Build API base URL.
 # Priority: API_BASE_URL > OCR_API_URL (legacy, path stripped automatically)
