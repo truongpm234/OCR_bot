@@ -185,11 +185,13 @@ def test_telegram_size_limits():
     assert len(ls.build_label_image(KV, "bot").getvalue()) < 10 * 1024 * 1024
 
 
-def test_payload_prefers_deep_link_then_falls_back_to_text():
-    with_link = ls._signature_payload(KV, "eqparsing_bot")
-    assert with_link == "https://t.me/eqparsing_bot?start=B22402382"
+def test_signature_payload_embeds_the_fields_not_a_deep_link():
+    """Printing a label must yield a self-contained code, with or without a bot."""
+    for username in ("eqparsing_bot", ""):
+        payload = ls._signature_payload(KV, username)
 
-    # No username known (offline build): embed the field text instead of "t.me/".
-    without = ls._signature_payload(KV, "")
-    assert "B22402382" in without
-    assert "t.me" not in without
+        assert "t.me" not in payload
+        assert payload.startswith("MMTB|")
+        assert "B22402382" in payload
+        # All seven fields are present.
+        assert len(payload.split("|")) == 8

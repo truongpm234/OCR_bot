@@ -49,7 +49,7 @@ This project delivers a dual-service architecture:
 - **Manual Equipment Addition (`/n`)**: Enter asset tags manually without a photo. Supports skipping unlabelled equipment, automatically storing `CHƯA CÓ MÃ`.
 - **Equipment Code Validation**: Validates all asset IDs against the factory code standard (`^B\d{8}$` — capital letter `B` followed by exactly 8 digits). Warnings let users correct mistakes or intentionally force-save non-standard tags.
 - **Sheet Duplicate Prevention**: Queries Google Sheets before persisting any record to prevent duplicate entries, warning the operator if a record with the same `Mã MMTB` already exists.
-- **Printable Equipment Labels (NEW)**: Every successful save returns a **printable label PNG** for that machine — the six data fields plus the inspection date, and a QR code emitted at **exactly 3x3 cm** at 300 DPI (print at 100% scale). Tape it on the machine: **scanning the QR opens the bot and shows all 7 fields** (6 data fields + inspection date) read live from the sheet, plus buttons to edit that machine or re-print the label. Re-issue any time with `/the [mã_mmtb]` (alias `/qr`). The QR stays scannable when printed small: error correction level **Q** (~25% recovery) and the full 4-module quiet zone. Vietnamese diacritics are rendered with a bundled Open Sans font (Apache-2.0, see `assets/fonts/`), so the label looks identical on Windows and on the Linux container. Set `LABEL_ENABLED=false` to go back to the plain QR photo. Batch saves still get one combined grid image.
+- **Printable Equipment Labels (NEW)**: Every successful save returns a **printable label PNG** for that machine — the six data fields plus the inspection date, and a QR code emitted at **exactly 3x3 cm** at 300 DPI (print at 100% scale). Tape it on the machine: **scanning the QR with any phone camera shows all 7 fields immediately** (6 data fields + inspection date). The code is *self-contained plain text*, so it works **offline, with no app, no bot account and no Telegram round-trip**. Re-issue any time with `/the [mã_mmtb]` (alias `/qr`). The QR stays scannable when printed small: error correction level **Q** (~25% recovery) and the full 4-module quiet zone. Vietnamese diacritics are rendered with a bundled Open Sans font (Apache-2.0, see `assets/fonts/`), so the label looks identical on Windows and on the Linux container. Set `LABEL_ENABLED=false` to go back to the plain QR photo. Batch saves still get one combined grid image.
 
 
 ### Extracted Machine Tag Fields
@@ -85,14 +85,21 @@ Guarantees enforced by `tests/test_sheet_write_contract.py`:
 - `QRCODE` (H) holds `https://t.me/<bot>?start=<Mã MMTB>`, so scanning the sheet itself also works.
 - `NGÀY KIỂM TRA` (I) defaults to today (`dd/mm/yyyy`, factory timezone) on insert and is printed on the label. It is **not** overwritten by the `/f` edit flow, so the operator can back-date it.
 - A label is **only** issued for rows that were actually written.
-- Column A (`TÊN MMTB`) must hold a **machine name**. If the value about to be written there looks like a plant coordinate (`B11-12`, `A23`, `RHT1`), `extract_row_data_for_update` swaps it back with column E when E holds a name, and the `/f` save step **refuses to write** when nothing can be swapped — a corrupted name column makes the record unfindable, so a clear message beats a silent overwrite.
+- Column A (`TÊN MMTB`) holds whatever was read or typed; the bot **never reorders columns**. Values are written exactly as they arrive, so OCR output and operator edits are preserved. If a scan genuinely puts a coordinate in the name column, fix it with `/f` — the sheet is where the mistake is visible. (`looks_like_position()` still logs a warning so the case is traceable.)
+
+### Editing Contract
+- Editing one field changes **that field only**. Every other value in the record — including `Trạng thái` and the OCR fields — is carried through untouched.
+- Choosing a status in the field menu stores it in the working record **immediately**, so it survives until the "save" button is pressed; no re-choosing is needed.
+- Only `Mã MMTB` and `Vị trí` are upper-cased on input. Machine names, models and notes keep the capitalisation the operator typed.
+- The field menu's own index decides which field a callback writes to. (Previously a stale sequential cursor was used, so choosing a status from the menu could overwrite `Vị trí`.)
 
 ### QR Payload
 ```
-MMTB|MÁY HÀN EHAVE, CM500|B22402081|CM-500|Xưởng AH2|A23|Đang hoạt động|12/11/2026 09:15
-https://t.me/eqparsing_bot?start=B22402081
+MMTB|MÁY HÀN EHAVE, CM500|B22402081|CM-500|Xưởng AH2|A23|Đang hoạt động|12/11/2026
 ```
-Line 1 never needs a network; line 2 always shows the latest sheet data. Positions are normalised (`b3` → `B3`) so the label and the sheet agree.
+Eight pipe-separated parts: the `MMTB` prefix followed by the **seven fields**. The code is pure text, so a phone camera displays the data with **no network, no bot and no app** — nothing is fetched from Telegram or the sheet. Positions are normalised (`b11-12` → `B11-12`) so the label and the sheet agree. A missing field becomes `—` and a missing inspection date falls back to today, keeping the field count stable.
+
+The `QRCODE` column (H) still stores `https://t.me/<bot>?start=<Mã MMTB>` for opening a record from the spreadsheet itself; that link is **not** embedded in the printed label.
 
 ### Shared Text Normalisation (`bot/services/text_utils.py`)
 Both `app/helpers.py` (Sheet writes / `/f` lookup) and `bot/services/qr_service.py` (QR payload) compare messy OCR text, so the logic lives in **one leaf module** — it imports nothing from `app`/`bot`, which keeps `qr_service` dependency-free.
@@ -300,7 +307,7 @@ Configure your `.env` variables according to the table below:
 | Variable Name | Required? | Default | Description | Example |
 |---|---|---|---|---|
 | `TELEGRAM_BOT_TOKEN` | **Yes** (for bot) | — | API Token from `@BotFather` | `123456789:ABCdef...` |
-| `TELEGRAM_BOT_USERNAME` | **Yes** (for full QR) | — | Bot username **without `@`**; builds the QR deep link. If empty the QR still renders but has only line 1 and column H stays blank. | `CealerBot` |
+| `TELEGRAM_BOT_USERNAME` | No | — | Bot username **without `@`**. Only used for the `QRCODE` sheet column (deep link that opens the bot) and for re-print buttons. The **printed label never contains a link** — it holds the record's own seven fields so a phone camera reads it offline. | `CealerBot` |
 | `API_BASE_URL` | No | `http://localhost:8000` | Base URL of the FastAPI OCR backend | `http://localhost:8000` |
 | `OCR_API_URL` | No | — | Legacy fallback for `API_BASE_URL` | `http://localhost:8000/parse-text` |
 | `PADDLE_BASE_URL` | Optional* | — | Baidu PaddleOCR API job endpoint. When empty **and** `PADDLE_API_KEY` is empty, the bot hides its "Paddle OCR" buttons entirely. | `https://paddleocr.aistudio-app.com/api/v2/ocr/jobs` |
@@ -556,7 +563,7 @@ Industrial nameplates often feature challenging layouts: QR codes splitting text
 | `/f [mã_mmtb]` | `find_mmtb_cmd` | Searches Google Sheets for an existing machine code, displays current data, and offers field-by-field in-place editing. |
 | `/n` | `new_manual_cmd` | Initiates manual equipment addition without a photo. Supports skipping unlabelled tags (`CHƯA CÓ MÃ`). |
 | `/qr [mã_mmtb]` | `qr_cmd` | Re-issues the QR label for an existing machine (looked up live from Google Sheets). |
-| `/start <mã_mmtb>` | `start` → `_handle_start_deeplink` | Deep-link entry point used by QR scans: shows the live sheet card plus **Sửa thiết bị này** / **Gửi lại mã QR** buttons. |
+| `/start <mã_mmtb>` | `start` → `_handle_start_deeplink` | Deep-link entry point (used by the `QRCODE` sheet column): shows the live sheet card plus **Sửa thiết bị này** / **In lại thẻ** buttons. Not needed for the printed label, whose QR carries the data itself. |
 | `qr_edit:<code>` | `handle_qr_callback` | From a scanned label: seeds the conversation and enters the shared `/f` field-edit loop. |
 | `qr_again:<code>` | `handle_qr_callback` | From a scanned label: re-sends the QR image. |
 | `📷 Đọc 1 hình` | `handle_main_menu_single` | Switches bot into single-image OCR mode. |
@@ -576,7 +583,7 @@ Beyond `.env` variables, the following project files control application behavio
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `TELEGRAM_BOT_USERNAME` | *(empty)* | Bot username **without `@`**. Required for the deep link (line 2) and the `QRCODE` column. When empty the bot resolves it once via `get_me()` and caches it in `bot_data`. |
+| `TELEGRAM_BOT_USERNAME` | *(empty)* | Bot username **without `@`**. Used to build the `QRCODE` sheet column (a deep link that opens the bot) and never embedded in a printed label. When empty the bot resolves it once via `get_me()` and caches it in `bot_data`. |
 | `QR_ENABLED` | `true` | Master switch. `false` = keep saving data, send no QR photos. |
 | `QR_BOX_SIZE` | `8` | Module size in px. `8` is readable at ~4 cm print; `10` for A5 labels. Auto-raised to `10` for payloads > 900 chars. |
 | `QR_BORDER` | `2` | Quiet zone in modules (`4` is the QR spec; `2` saves space on small labels). |

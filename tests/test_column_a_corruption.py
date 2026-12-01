@@ -83,8 +83,13 @@ def test_looks_like_position_allows_real_names(value):
     assert helpers.looks_like_position(value) is False
 
 
-def test_swapped_name_and_position_are_swapped_back():
-    """If the name is a coordinate and E holds the name, repair instead of ruin."""
+def test_values_are_written_exactly_as_read_never_reordered():
+    """OCR data must not be reordered.
+
+    An earlier "repair" swapped column A and E when A looked like a coordinate.
+    That silently rewrote correct operator data, so the rule now is: store what
+    was read, and leave fixing a wrong scan to the person who can see the sheet.
+    """
     kv = {
         "machine_name": "B11-12",
         "Mã MMTB": "B22402364",
@@ -94,12 +99,12 @@ def test_swapped_name_and_position_are_swapped_back():
 
     row = helpers.extract_row_data_for_update(kv)
 
-    assert row[0] == "MÁY HÀN CỔNG DH1500"
-    assert row[4] == "B11-12"
+    # Column A keeps the value that belonged to column A; E keeps its own.
+    assert row[0] == "B11-12"
+    assert row[4] == "MÁY HÀN CỔNG DH1500"
 
 
-def test_coordinate_in_column_a_with_no_name_is_written_unchanged():
-    """Nothing to swap in — keep the data rather than blank the row."""
+def test_coordinate_in_column_a_is_kept_verbatim():
     kv = {"machine_name": "B11-12", "Mã MMTB": "B22402364", "Vị trí": "B11-12"}
 
     row = helpers.extract_row_data_for_update(kv)
@@ -108,8 +113,8 @@ def test_coordinate_in_column_a_with_no_name_is_written_unchanged():
 
 
 @pytest.mark.asyncio
-async def test_save_refuses_to_write_a_position_into_column_a(monkeypatch):
-    """The bot must not persist a row that cannot be found by name again."""
+async def test_save_writes_a_coordinate_in_column_a_without_refusing(monkeypatch):
+    """Saving must never be blocked: the operator's own edit is written as-is."""
     written = {}
 
     async def _lookup(code):
@@ -167,8 +172,8 @@ async def test_save_refuses_to_write_a_position_into_column_a(monkeypatch):
     ctx = _Ctx()
     await initbot.handle_find_save_confirmation(_Upd(), ctx)
 
-    assert "row_data" not in written, "nothing may be written"
-    assert any("Không ghi vào Google Sheets" in m for m in ctx.bot.messages)
+    assert "row_data" in written, "the save must go through"
+    assert written["row_data"][0] == "B11-12"
 
 
 # ─────────────────────────────────────────────────────────────────────────────

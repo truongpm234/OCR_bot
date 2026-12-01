@@ -1159,11 +1159,16 @@ async def handle_status_choice(update: Update, context: ContextTypes.DEFAULT_TYP
     await query.answer()
 
     status_data = query.data
-    chosen_status = STATUS_BY_CALLBACK.get(status_data, "—")
+    chosen_status = STATUS_BY_CALLBACK.get(status_data)
 
-    if "kv" not in context.user_data:
-        context.user_data["kv"] = {}
-    context.user_data["kv"]["status"] = chosen_status
+    if not chosen_status:
+        await query.edit_message_text(
+            "⚠️ Trạng thái không hợp lệ. Vui lòng chọn lại.",
+            parse_mode="HTML",
+        )
+        return SELECT_STATUS
+
+    context.user_data.setdefault("kv", {})["status"] = chosen_status
 
     confirm_kb = [[
         InlineKeyboardButton("✅ Đúng, lưu lại", callback_data=CB_CONFIRM_YES),
@@ -1699,7 +1704,12 @@ async def _prompt_field(
     """
     label, key = FIELDS[idx]
     current = html.escape(_get_kv(context.user_data.get("kv", {}), key))
+    # The menu is the source of truth for which field is being answered.
+    # `field_index` is the sequential cursor and is stale when the operator
+    # jumped here from the menu -- reading it wrote the chosen status into
+    # whatever field the cursor happened to point at.
     context.user_data["picker_index"] = idx
+    context.user_data["field_index"] = idx
 
     text = f"📝 <b>{label}</b>\n\nHiện tại: <code>{current}</code>\n\nNhập giá trị mới:"
 
@@ -1779,10 +1789,28 @@ async def _back_to_picker(
 # STEP 4 — Receive text input for each field
 # ═════════════════════════════════════════════
 async def handle_field_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_input = update.message.text.strip().upper()
-    idx        = context.user_data["field_index"]
-    kv         = context.user_data["kv"]
+    raw_input  = update.message.text.strip()
+    # `picker_index` wins when the operator jumped here from the menu.
+    idx        = context.user_data.get("picker_index")
+    if idx is None:
+        idx = context.user_data.get("field_index", 0)
+    kv         = context.user_data.setdefault("kv", {})
+
+    if not isinstance(idx, int) or not 0 <= idx < len(FIELDS):
+        await update.message.reply_text(
+            "⚠️ Không xác định được trường cần sửa. Dùng /f để mở lại.",
+        )
+        return ConversationHandler.END
+
     label, key = FIELDS[idx]
+
+    # Only codes and coordinates are upper-cased. Doing it to every field
+    # rewrote machine names and models ("Máy hàn" -> "MÁY HÀN"), which is data
+    # the operator typed and did not ask to change.
+    if key in ("Mã MMTB", "Vị trí"):
+        user_input = raw_input.upper()
+    else:
+        user_input = raw_input
 
     # Flow 1: manual-add Validation Guard
     if key == "Mã MMTB" and context.user_data.get("is_manual_add"):
@@ -1832,8 +1860,21 @@ async def handle_status_callback(update: Update, context: ContextTypes.DEFAULT_T
 
     status_data = query.data
 
-    idx = context.user_data["field_index"]
-    kv = context.user_data["kv"]
+    # Prefer the menu's index: it is set explicitly when a field prompt is
+    # shown, whereas `field_index` is a sequential cursor that may point
+    # somewhere else. Falling back keeps the plain sequential flow working.
+    idx = context.user_data.get("picker_index")
+    if idx is None:
+        idx = context.user_data.get("field_index", 0)
+
+    if not isinstance(idx, int) or not 0 <= idx < len(FIELDS):
+        await query.edit_message_text(
+            "⚠️ Không xác định được trường cần sửa. Dùng /f để mở lại.",
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    kv = context.user_data.setdefault("kv", {})
     label, key = FIELDS[idx]
 
     if status_data == "status:keep":
@@ -1841,7 +1882,14 @@ async def handle_status_callback(update: Update, context: ContextTypes.DEFAULT_T
         note = f"↩️ Giữ nguyên <b>{label}</b>: <code>{html.escape(chosen_status)}</code>"
         await query.edit_message_text(text=note, parse_mode="HTML")
     else:
-        chosen_status = STATUS_BY_CALLBACK.get(status_data, "—")
+        chosen_status = STATUS_BY_CALLBACK.get(status_data)
+        if not chosen_status:
+            await query.edit_message_text(
+                "⚠️ Trạng thái không hợp lệ. Chọn lại giúp mình nhé.",
+            )
+            return EDIT_FIELD
+
+        # Write to the key of the field that was actually asked.
         kv[key] = chosen_status
         context.user_data["kv"] = kv
         note = f"✔️ Đã cập nhật <b>{label}</b>: <code>{html.escape(chosen_status)}</code>"
@@ -1859,8 +1907,19 @@ async def handle_edit_keep_callback(update: Update, context: ContextTypes.DEFAUL
     query = update.callback_query
     await query.answer()
 
-    idx = context.user_data["field_index"]
-    kv = context.user_data["kv"]
+    # Same rule as the other field callbacks: the menu's index is authoritative.
+    idx = context.user_data.get("picker_index")
+    if idx is None:
+        idx = context.user_data.get("field_index", 0)
+
+    if not isinstance(idx, int) or not 0 <= idx < len(FIELDS):
+        await query.edit_message_text(
+            "⚠️ Không xác định được trường cần sửa. Dùng /f để mở lại.",
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    kv = context.user_data.setdefault("kv", {})
     label, key = FIELDS[idx]
 
     current = _get_kv(kv, key)
@@ -1908,8 +1967,19 @@ async def handle_edit_skip_callback(update: Update, context: ContextTypes.DEFAUL
     query = update.callback_query
     await query.answer()
 
-    idx = context.user_data["field_index"]
-    kv  = context.user_data["kv"]
+    # Menu index wins; the sequential cursor is only a fallback.
+    idx = context.user_data.get("picker_index")
+    if idx is None:
+        idx = context.user_data.get("field_index", 0)
+
+    if not isinstance(idx, int) or not 0 <= idx < len(FIELDS):
+        await query.edit_message_text(
+            "⚠️ Không xác định được trường cần sửa. Dùng /f để mở lại.",
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    kv  = context.user_data.setdefault("kv", {})
     label, key = FIELDS[idx]
 
     is_manual = context.user_data.get("is_manual_add", False)
@@ -2282,30 +2352,6 @@ async def handle_find_save_confirmation(update: Update, context: ContextTypes.DE
         # Only the 6 bot-owned columns are written, so operator data living in
         # NOTE (G) and QRCODE (H) survives the edit.
         row_data = extract_row_data_for_update(kv)
-
-        # Last line of defence: column A must hold a machine name. If it looks
-        # like a plant coordinate the kv dict is inconsistent (the reported
-        # "TÊN MMTB became the position I just edited" bug), so refuse rather
-        # than overwrite the row with data that can never be searched again.
-        if helpers.looks_like_position(row_data[0]):
-            logging.error(
-                f"[FIND_UPDATE] Refusing to write: column A would be "
-                f"{row_data[0]!r}, which looks like a position. kv keys={list(kv)}"
-            )
-            await context.bot.send_message(
-                chat_id=query.message.chat_id,
-                text=(
-                    "⚠️ <b>Không ghi vào Google Sheets.</b>\n\n"
-                    f"Tên thiết bị đang là <code>{html.escape(row_data[0])}</code> "
-                    "— trông giống <b>vị trí</b> chứ không phải tên máy, nên có thể "
-                    "hai trường đã bị lẫn.\n\n"
-                    "Dùng <code>/f " + html.escape(mmtb_code or "") + "</code> mở lại "
-                    "và sửa trường <b>🏷️ Tên thiết bị</b> trước khi lưu."
-                ),
-                parse_mode="HTML",
-            )
-            context.user_data.clear()
-            return ConversationHandler.END
 
         success = await sheet_service.update_row_in_sheet(row_index, row_data, "FIND_UPDATE")
 

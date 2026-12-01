@@ -30,7 +30,16 @@ EMPTY_VALUE = "\u2014"
 DEDUP_EXEMPT = {"ch\u01b0a c\u00f3 m\u00e3", "chua co ma", "", EMPTY_VALUE}
 
 _WHITESPACE_RE = re.compile(r"\s+")
-_POSITION_RE = re.compile(r"^\s*([A-Za-z]{1,3})\s*[-_ ]?\s*(\d{1,3})\s*$")
+#: A plant coordinate: 1-3 leading letters, then a number, optionally a second
+#: number for a range (``B11-12``, ``A1/2``) and an optional trailing note
+#: (``C12 (AH2)``). The sheet mixes ``B11-12`` with ``b11-12``; both must
+#: normalise to the same text or the printed QR disagrees with the sheet.
+_POSITION_RE = re.compile(
+    r"^\s*([A-Za-z]{1,3})\s*[-_ ]?\s*(\d{1,3})"
+    r"(?:\s*[-_/]\s*(\d{1,3}))?"
+    r"(?:\s*(\([^)]*\)))?"
+    r"\s*$"
+)
 
 
 def normalize(value: Any) -> str:
@@ -73,7 +82,15 @@ def normalize_position(value: Optional[str]) -> str:
     text = _WHITESPACE_RE.sub(" ", str(value)).strip()
     match = _POSITION_RE.match(text)
     if match:
-        return f"{match.group(1).upper()}{match.group(2)}"
+        letters, first, second, note = match.groups()
+        out = f"{letters.upper()}{first}"
+        if second:
+            # Preserve the separator the operator used only as a plain dash:
+            # the sheet does not distinguish '-' from '/', so '-' is canonical.
+            out += f"-{second}"
+        if note:
+            out += f" {note.upper()}"
+        return out
     return text
 
 

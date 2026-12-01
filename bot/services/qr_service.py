@@ -11,19 +11,21 @@ Its only third-party dependencies are ``qrcode`` and ``Pillow``, and ``qrcode``
 is imported **lazily** inside :func:`build_qr_image` so that a deployment
 missing the package still runs (it simply produces no QR + one warning).
 
-Payload format (two lines)
---------------------------
-Line 1 — self-contained plain text (any phone camera reads it **offline**):
+Payload format
+--------------
+One self-contained line of plain text, readable by **any phone camera with no
+network, no app and no backend**:
 
-    MMTB|B22402081|MÁY HÀN EHAVE, CM500|CM-500|Xưởng AH2|A23|Đang hoạt động|12/11/2026 09:15
+    MMTB|MÁY HÀN EHAVE, CM500|B22402081|CM-500|Xưởng AH2|A23|Đang hoạt động|12/11/2026
 
-Line 2 — Telegram deep link (only when the bot username is known):
+The ``MMTB`` prefix is followed by the seven fields — machine name, code, model,
+plant, position, status and inspection date. Scanning a printed label therefore
+shows the machine's data immediately; nothing is fetched from Telegram or from
+Google Sheets.
 
-    https://t.me/<bot_username>?start=B22402081
-
-Line 1 lets an operator stick a printed label on the machine and read the data
-with no network and no backend. Line 2 lets a scan pull the *live* row from
-Google Sheets and re-use the existing ``/f`` edit flow.
+A Telegram deep link is **not** part of this payload. :func:`build_telegram_link`
+is still exported because the sheet's ``QRCODE`` column uses it to open the bot
+from the spreadsheet itself.
 
 Every function here is best-effort: it returns ``None`` instead of raising when
 QR generation is impossible, so a broken QR can never break the save flow.
@@ -69,7 +71,9 @@ DEFAULT_BATCH_COLUMNS = 3
 BATCH_GAP_PX = 16
 BATCH_MARGIN_PX = 16
 
-#: Field order used for line 1 of the payload.
+#: Field order used for line 1 of the payload. Includes the inspection date so
+#: the code is self-contained: scanning it shows all seven fields with no
+#: network, no bot and no backend.
 _PAYLOAD_FIELD_ORDER: Tuple[str, ...] = (
     "machine_name",
     "Mã MMTB",
@@ -77,6 +81,7 @@ _PAYLOAD_FIELD_ORDER: Tuple[str, ...] = (
     "Xưởng",
     "Vị trí",
     "status",
+    "NGÀY KIỂM TRA",
 )
 
 #: Human labels used when building the Telegram caption.
@@ -87,6 +92,7 @@ _FIELD_LABELS: Dict[str, str] = {
     "Xưởng": "🏭 Xưởng",
     "Vị trí": "📍 Vị trí",
     "status": "⚡ Trạng thái",
+    "NGÀY KIỂM TRA": "📅 Ngày kiểm tra",
 }
 
 #: Accepted spelling variants for each canonical key. OCR output is noisy, so
@@ -98,6 +104,14 @@ _FIELD_ALIASES: Dict[str, Tuple[str, ...]] = {
     "Xưởng": ("xưởng", "xuong", "xương", "px", "phân xưởng", "phan xuong", "nhà máy"),
     "Vị trí": ("vị trí", "vi tri", "vitri", "tri", "v tri"),
     "status": ("status", "trạng thái", "trang thai"),
+    "NGÀY KIỂM TRA": (
+        "ngày kiểm tra",
+        "ngay kiem tra",
+        "ngày kt",
+        "ngay kt",
+        "kiểm tra",
+        "kiem tra",
+    ),
 }
 
 #: Sentinel codes that are allowed to repeat (machine not tagged yet).
@@ -258,25 +272,31 @@ def build_telegram_link(username: str, code: str) -> str:
 
 def build_qr_payload(
     kv: Optional[Dict[str, Any]],
-    bot_username: str = "",
+    bot_username: str = "",          # kept for API compatibility, unused
     timestamp: Optional[datetime] = None,
 ) -> str:
-    """Build the two-line QR payload described in the module docstring."""
-    stamp = (timestamp or _now()).strftime("%d/%m/%Y %H:%M")
+    """Build the self-contained, human-readable single-line payload.
 
+    The code holds the machine's own data, so a phone camera shows the seven
+    fields immediately — no bot, no link, no network round-trip:
+
+        MMTB|MÁY HÀN EHAVE, CM500|B22402081|CM-500|Xưởng AH2|A23|Đang hoạt động|01/12/2026
+
+    ``bot_username`` is accepted (and ignored) so older call-sites keep working.
+    """
     parts: List[str] = [QR_PREFIX]
     for key in _PAYLOAD_FIELD_ORDER:
         value = _get_field(kv, key)
         if key == "Vị trí":
             value = normalize_position(value)
         parts.append(_sanitize(value))
-    parts.append(stamp)
 
-    lines = ["|".join(parts)]
-    link = build_telegram_link(bot_username, _get_field(kv, "Mã MMTB"))
-    if link:
-        lines.append(link)
-    return "\n".join(lines)
+    # Fall back to "today" only when the record carries no inspection date, so
+    # the field is never blank on a freshly printed label.
+    if parts[-1] in ("", EMPTY_VALUE):
+        parts[-1] = (timestamp or _now()).strftime("%d/%m/%Y")
+
+    return "|".join(parts)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

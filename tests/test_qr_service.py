@@ -42,17 +42,19 @@ def clean_env(monkeypatch):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_payload_has_two_lines_with_link(clean_env):
-    clean_env.setenv("TELEGRAM_BOT_USERNAME", "eqparsing_bot")
+def test_payload_carries_all_seven_fields_and_no_link(clean_env):
+    """The code must be self-contained: scanning it shows data, not a URL.
 
+    ``bot_username`` is still accepted so old call-sites keep working, but it
+    must not leak a Telegram deep link into the printed code.
+    """
     payload = qr_service.build_qr_payload(KV, bot_username="eqparsing_bot", timestamp=STAMP)
-    lines = payload.split("\n")
 
-    assert len(lines) == 2
-    assert lines[0] == (
-        "MMTB|MÁY HÀN EHAVE, CM500 DC|B22402081|CM-500|Xưởng AH2|A23|Đang hoạt động|12/11/2026 09:15"
+    assert "\n" not in payload
+    assert "t.me" not in payload
+    assert payload == (
+        "MMTB|MÁY HÀN EHAVE, CM500 DC|B22402081|CM-500|Xưởng AH2|A23|Đang hoạt động|12/11/2026"
     )
-    assert lines[1] == "https://t.me/eqparsing_bot?start=B22402081"
 
 
 def test_payload_without_username_has_one_line(clean_env):
@@ -66,7 +68,7 @@ def test_empty_fields_become_placeholder(clean_env):
     payload = qr_service.build_qr_payload({"Mã MMTB": "B1"}, timestamp=STAMP)
     parts = payload.split("|")
 
-    # MMTB + 6 fields + timestamp
+    # MMTB + 7 fields (name, code, model, plant, position, status, date)
     assert len(parts) == 8
     assert parts[1] == qr_service.EMPTY_VALUE          # machine_name missing
     assert parts[2] == "B1"

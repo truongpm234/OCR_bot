@@ -18,8 +18,8 @@ Layout (black on white — printed on any mono laser printer)
     | TRẠNG THÁI Đang hoạt động            |
     | KIỂM TRA   01/12/2026                |
     |            +----------+              |
-    |            |   QR     |  Quét để     |
-    |            |  3 x 3cm |  tra cứu     |
+    |            |   QR     |  Quét là ra  |
+    |            |  3 x 3cm |  7 thông tin |
     |            +----------+              |
     +--------------------------------------+
 
@@ -336,7 +336,7 @@ def build_label_image(
         qr_y = margin + int(px * 0.75)
         image.paste(qr_img, (qr_x, qr_y))
 
-        hint = f"Quét để tra cứu ({QR_PRINT_CM:g}×{QR_PRINT_CM:g}cm)"
+        hint = f"Quét là ra 7 thông tin ({QR_PRINT_CM:g}×{QR_PRINT_CM:g}cm)"
         hint_w = draw.textlength(hint, font=hint_font)
         draw.text(
             ((qr_x + qr_px / 2) - hint_w / 2, qr_y + qr_px + int(px * 0.10)),
@@ -396,20 +396,16 @@ def _wrap(draw, text: str, font, max_width: int) -> list:
 
 
 def _signature_payload(kv: Optional[Dict[str, Any]], bot_username: str) -> str:
-    """QR payload: the bot deep link, falling back to plain readable text.
+    """QR payload: the record's own seven fields, readable with no network.
 
-    The link is preferred because scanning it with a phone camera opens the bot
-    on this exact asset (the sheet is the single source of truth, so the data
-    shown is always current). Without a known username we still embed the six
-    fields so an offline scan shows the information printed on the label.
+    Scanning this with a plain phone camera (no app, no bot) shows the machine
+    data immediately, which is what a label on a shop-floor machine needs.
+    ``bot_username`` is ignored; the signature keeps its arity so call-sites and
+    tests do not care.
     """
-    from bot.services.qr_service import build_qr_payload, build_telegram_link
+    from bot.services.qr_service import build_qr_payload
 
-    code = _get_field(kv, "Mã MMTB")
-    link = build_telegram_link(bot_username, code)
-    if link:
-        return link
-    return build_qr_payload(kv, bot_username="")
+    return build_qr_payload(kv)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -444,5 +440,6 @@ def build_label_caption(kv: Optional[Dict[str, Any]]) -> str:
         f"🖨️ <b>Thẻ in thiết bị — <code>{safe}</code></b>\n\n"
         f"In ở <b>khổ 100%</b> (300 DPI) để mã QR đúng "
         f"<b>{QR_PRINT_CM:g}×{QR_PRINT_CM:g} cm</b>.\n"
-        "Dán lên máy, sau đó chỉ cần quét QR là ra thông tin thiết bị."
+        "Mã QR chứa sẵn <b>7 thông tin</b> của máy — quét bằng camera "
+        "thường là thấy ngay, không cần mở Telegram."
     )

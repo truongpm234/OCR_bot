@@ -1020,22 +1020,14 @@ def extract_row_data_for_update(kv: Dict[str, str]) -> List[str]:
     # return a Vietnamese label instead, so resolve it with the same pipeline.
     status_val = get_standardized_value(kv, "status")
 
-    # Guard the "position landed in the name column" corruption: column A must
-    # hold a name. If it looks like a coordinate while column E holds something
-    # name-shaped, the two were swapped -- swap them back instead of writing a
-    # row that can never be found again.
+    # A coordinate in column A is logged but NOT reordered: the operator
+    # asked for the OCR values to be stored as read. Silently swapping A and E
+    # rewrote correct data, which is worse than the symptom it tried to hide.
     if looks_like_position(machine_name):
-        if vi_tri and not looks_like_position(vi_tri):
-            logger.warning(
-                f"[SHEET] Column A looked like a position ({machine_name!r}) and "
-                f"column E like a name ({vi_tri!r}); swapping to protect the row."
-            )
-            machine_name, vi_tri = vi_tri, machine_name
-        else:
-            logger.warning(
-                f"[SHEET] Column A value {machine_name!r} looks like a position, "
-                "not a machine name; writing it unchanged (nothing to swap in)."
-            )
+        logger.warning(
+            f"[SHEET] Column A value {machine_name!r} looks like a plant "
+            "coordinate rather than a machine name. Writing as given."
+        )
 
     # If Model is empty but is written in the machine name, extract it
     if not model and machine_name and "model" in machine_name.lower():
