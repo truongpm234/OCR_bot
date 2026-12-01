@@ -6,7 +6,7 @@ These lock the guarantees the Telegram UI relies on:
 * a real API failure **raises** ``SheetsWriteError``
 * a disabled/misconfigured integration **raises** ``SheetsUnavailableError``
 * duplicate detection scans the **whole** sheet and also the current batch
-* the header is upgraded to 8 columns in-place and never shrinks
+* the header is upgraded to 9 columns in-place and never shrinks
 * an in-place row update never touches ``NOTE`` (G) or ``QRCODE`` (H)
 
 Everything runs against ``FakeWorksheet`` — four methods are enough to pin the
@@ -233,12 +233,12 @@ def test_dedup_disabled_writes_everything(monkeypatch, fake_ws):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_empty_sheet_writes_full_8_column_header(fake_ws):
+def test_empty_sheet_writes_full_9_column_header(fake_ws):
     fake_ws.rows = []
 
     helpers.append_results_to_sheet_sync([make("B22402081")], "TEST")
 
-    assert fake_ws.updated[0]["range_name"] == "A1:H1"
+    assert fake_ws.updated[0]["range_name"] == "A1:I1"
     assert fake_ws.updated[0]["values"] == [HEADERS]
 
 
@@ -248,7 +248,7 @@ def test_legacy_6_column_header_is_upgraded_in_place(fake_ws):
 
     helpers.append_results_to_sheet_sync([make("B22402081")], "TEST")
 
-    assert fake_ws.updated[0]["range_name"] == "A1:H1"
+    assert fake_ws.updated[0]["range_name"] == "A1:I1"
     assert fake_ws.updated[0]["values"] == [HEADERS]
 
 
@@ -275,7 +275,7 @@ def test_add_cols_failure_does_not_break_write(fake_ws):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_appended_row_has_8_columns_with_qrcode(fake_ws):
+def test_appended_row_has_9_columns_with_qrcode(fake_ws):
     helpers.append_results_to_sheet_sync([make("B22402081")], "TEST")
 
     row = fake_ws.appended[0]
@@ -283,6 +283,21 @@ def test_appended_row_has_8_columns_with_qrcode(fake_ws):
     assert row[helpers.MMTB_COL_IDX] == "B22402081"
     assert row[helpers.NOTE_COL_IDX] == ""
     assert row[helpers.QR_COL_IDX] == "https://t.me/eqparsing_bot?start=B22402081"
+    # Column I defaults to today's date so a printed label always has one.
+    assert row[helpers.INSPECT_DATE_COL_IDX] == helpers.today_ddmmyyyy()
+
+
+def test_inspection_date_can_be_supplied(fake_ws):
+    helpers.append_results_to_sheet_sync(
+        [make("B22402081", **{"NGÀY KIỂM TRA": "05/03/2027"})], "TEST"
+    )
+
+    assert fake_ws.appended[0][helpers.INSPECT_DATE_COL_IDX] == "05/03/2027"
+
+
+def test_headers_end_at_column_i():
+    assert helpers.SHEET_HEADERS_FULL[-1] == "NGÀY KIỂM TRA"
+    assert helpers.SHEET_COLUMN_COUNT == 9
 
 
 def test_ragged_existing_rows_do_not_raise(fake_ws):
@@ -321,13 +336,13 @@ def test_position_is_normalised_in_stored_row(fake_ws):
 def test_append_pins_table_range_to_the_header_row(fake_ws):
     helpers.append_results_to_sheet_sync([make("B22402081")], "TEST")
 
-    assert fake_ws.table_range_used == "A1:H1"
+    assert fake_ws.table_range_used == "A1:I1"
 
 
 def test_table_range_covers_every_bot_column():
     """Guard the constant against a future header change."""
-    assert helpers.APPEND_TABLE_RANGE == "A1:H1"
-    assert helpers.SHEET_COLUMN_COUNT == 8
+    assert helpers.APPEND_TABLE_RANGE == "A1:I1"
+    assert helpers.SHEET_COLUMN_COUNT == 9
 
 
 def test_append_anchor_accepts_table_starting_at_column_a(fake_ws):
@@ -378,7 +393,7 @@ def test_append_anchor_accepts_sheet_qualified_ranges(fake_ws, table_range):
 
 
 def test_append_anchor_does_not_reject_multi_letter_columns(fake_ws):
-    """A..Z is fine; 'AA' would be outside our 8 columns and must be rejected."""
+    """A..Z is fine; 'AA' would be outside our 9 columns and must be rejected."""
     fake_ws.report_table_range = "AA1:AH4"
 
     with pytest.raises(helpers.SheetsWriteError, match="wrong columns"):

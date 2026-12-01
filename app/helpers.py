@@ -7,6 +7,7 @@ import time
 import asyncio
 import httpx
 import logging
+from datetime import datetime
 from typing import Optional, Dict, List, Tuple
 from fastapi import HTTPException, status
 from pydantic import BaseModel, Field
@@ -90,16 +91,17 @@ class SheetsWriteError(RuntimeError):
     """The Google Sheets write API call failed at runtime."""
 
 
-#: Column layout of the inventory sheet (A..H).
+#: Column layout of the inventory sheet (A..I).
 SHEET_HEADERS_FULL: List[str] = [
-    "TÊN MMTB",   # A
-    "Mã MMTB",    # B
-    "MODEL",      # C
-    "XƯỞNG",      # D
-    "VỊ TRÍ",     # E
-    "TRẠNG THÁI", # F
-    "NOTE",       # G — operator-maintained, never overwritten by the bot
-    "QRCODE",     # H — Telegram deep link for this asset
+    "TÊN MMTB",      # A
+    "Mã MMTB",       # B
+    "MODEL",         # C
+    "XƯỞNG",         # D
+    "VỊ TRÍ",        # E
+    "TRẠNG THÁI",    # F
+    "NOTE",          # G — operator-maintained, never overwritten by the bot
+    "QRCODE",        # H — Telegram deep link for this asset
+    "NGÀY KIỂM TRA",  # I — last inspection date (dd/mm/yyyy), printed on the label
 ]
 
 #: Column index of the unique asset code (0-based).
@@ -108,6 +110,8 @@ MMTB_COL_IDX = 1
 NOTE_COL_IDX = 6
 #: Column index of the QRCODE deep link (0-based).
 QR_COL_IDX = 7
+#: Column index of the inspection date (0-based).
+INSPECT_DATE_COL_IDX = 8
 #: Number of columns written on INSERT (all of them).
 SHEET_COLUMN_COUNT = len(SHEET_HEADERS_FULL)
 #: Number of columns the bot is allowed to overwrite on an in-place UPDATE.
@@ -849,6 +853,24 @@ def _verify_append_anchor(response: dict, source: str) -> None:
     logger.debug(f"[{source}] append anchored at '{table_range}'.")
 
 
+def today_ddmmyyyy() -> str:
+    """Today's date as ``dd/mm/yyyy`` in the factory timezone.
+
+    Mirrors :func:`bot.services.qr_service._now` so the date written to the
+    sheet and the date printed on the label can never disagree. Falls back to
+    local time when the tz database is missing (Windows without ``tzdata``).
+    """
+    tz_name = os.getenv("QR_TZ", "Asia/Ho_Chi_Minh").strip()
+    if tz_name:
+        try:
+            from zoneinfo import ZoneInfo
+
+            return datetime.now(ZoneInfo(tz_name)).strftime("%d/%m/%Y")
+        except Exception:  # pragma: no cover - depends on host tz data
+            pass
+    return datetime.now().strftime("%d/%m/%Y")
+
+
 def build_qr_lookup_url(code: str) -> str:
     """Value written to the ``QRCODE`` column: a Telegram deep link for the asset.
 
@@ -895,12 +917,15 @@ def get_standardized_value(key_value_dict: Dict[str, str], standard_key: str) ->
 
 
 def extract_row_data(kv: Dict[str, str]) -> List[str]:
-    """Standardise a key-value mapping into the 8 sheet columns (A..H).
+    """Standardise a key-value mapping into the 9 sheet columns (A..I).
 
-    Layout: ``[TÊN MMTB, Mã MMTB, MODEL, XƯỞNG, VỊ TRÍ, TRẠNG THÁI, NOTE, QRCODE]``
+    Layout: ``[TÊN MMTB, Mã MMTB, MODEL, XƯỞNG, VỊ TRÍ, TRẠNG THÁI, NOTE,
+    QRCODE, NGÀY KIỂM TRA]``
 
     * ``NOTE`` (G) is written empty on insert — it is operator-maintained.
     * ``QRCODE`` (H) holds the Telegram deep link for the asset.
+    * ``NGÀY KIỂM TRA`` (I) defaults to today (dd/mm/yyyy) so every new row has
+      a date to print on its label; the operator can edit it later.
     """
     row = extract_row_data_for_update(kv)
     if not row:
@@ -908,7 +933,8 @@ def extract_row_data(kv: Dict[str, str]) -> List[str]:
 
     note = get_standardized_value(kv, "NOTE") if kv else ""
     code = row[MMTB_COL_IDX]
-    return row + [note, build_qr_lookup_url(code)]
+    inspected = get_standardized_value(kv, "NGÀY KIỂM TRA") if kv else ""
+    return row + [note, build_qr_lookup_url(code), inspected or today_ddmmyyyy()]
 
 
 def extract_row_data_for_update(kv: Dict[str, str]) -> List[str]:

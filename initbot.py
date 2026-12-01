@@ -3,7 +3,7 @@ import json
 import logging
 import asyncio
 import httpx
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 
@@ -21,7 +21,7 @@ from telegram.ext import (
 
 from bot.services.sheet_service import SheetService
 from bot.services.duplicate_service import DuplicateService
-from bot.services import qr_service
+from bot.services import label_service, qr_service
 from bot.ui import field_picker as _picker
 from app.helpers import (
     extract_row_data_for_update,
@@ -222,6 +222,27 @@ FIELDS = [
     ("📍 Vị trí",       "Vị trí"),
     ("⚡ Trạng thái",    "status"),
 ]
+
+#: Every equipment status the operator can pick: (button label, callback, value).
+#: Single source of truth — the sequential prompt, the field menu and the
+#: callback map are all built from this, so adding a status is a one-line change.
+STATUS_CHOICES: List[Tuple[str, str, str]] = [
+    ("🟢 Đang hoạt động", "status:active",    "Đang hoạt động"),
+    ("🔴 Ngưng hoạt động", "status:inactive",  "Ngưng hoạt động"),
+    ("⚠️ Đã thanh lý",    "status:disposed",  "Đã thanh lý"),
+    ("🏷️ Chưa dán tem",   "status:no_label",  "Chưa dán tem"),
+    ("❔ Không xác định",  "status:unknown",   "Không xác định"),
+]
+
+#: callback_data -> Vietnamese value stored in the sheet.
+STATUS_BY_CALLBACK: Dict[str, str] = {cb: value for _l, cb, value in STATUS_CHOICES}
+
+
+def status_keyboard(rows: int = 2) -> List[List[InlineKeyboardButton]]:
+    """Build the status buttons, ``rows`` per line (last line may be short)."""
+    choices = [InlineKeyboardButton(label, callback_data=cb) for label, cb, _v in STATUS_CHOICES]
+    rows = max(1, rows)
+    return [choices[i:i + rows] for i in range(0, len(choices), rows)]
 
 
 # ─────────────────────────────────────────────
@@ -816,13 +837,15 @@ def _build_equipment_card_buttons(code: str) -> InlineKeyboardMarkup:
 
 
 async def qr_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """`/qr <Mã MMTB>` — re-issue the QR label for one asset."""
+    """`/the <Mã MMTB>` (alias `/qr`) — print the label for one asset."""
     if not context.args:
         await update.message.reply_text(
-            "🔳 <b>Cách dùng:</b>\n"
-            "<code>/qr &lt;Mã MMTB&gt;</code>\n\n"
-            "Ví dụ: <code>/qr B22402081</code>\n\n"
-            "Mẹo: mã QR cũng được gửi tự động sau mỗi lần lưu thiết bị.",
+            "🖨️ <b>In thẻ thiết bị</b>\n\n"
+            "<code>/the &lt;Mã MMTB&gt;</code>\n\n"
+            "Ví dụ: <code>/the B22402081</code>\n\n"
+            "Thẻ gồm 6 trường thông tin + ngày kiểm tra và mã QR "
+            "<b>3×3 cm</b>. In ở khổ <b>100%</b> để quét được.\n\n"
+            "Mẹo: thẻ cũng được gửi tự động sau mỗi lần lưu thiết bị.",
             parse_mode="HTML",
         )
         return
@@ -848,8 +871,8 @@ async def qr_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sent = await _send_equipment_qr(context, update.message.chat_id, record["kv"])
     if not sent:
         await update.message.reply_text(
-            "⚠️ Không tạo được mã QR. Kiểm tra <code>QR_ENABLED</code> và gói "
-            "<code>qrcode[pil]</code> đã cài đặt chưa.",
+            "⚠️ Không tạo được thẻ. Kiểm tra <code>LABEL_ENABLED</code>, "
+            "<code>QR_ENABLED</code> và gói <code>qrcode[pil]</code> đã cài đặt chưa.",
             parse_mode="HTML",
         )
 
@@ -1085,16 +1108,7 @@ async def handle_engine_choice(update: Update, context: ContextTypes.DEFAULT_TYP
             parse_mode="Markdown",
         )
 
-        status_kb = [
-            [
-                InlineKeyboardButton("🟢 Đang hoạt động", callback_data="status:active"),
-                InlineKeyboardButton("🔴 Ngưng hoạt động", callback_data="status:inactive"),
-            ],
-            [
-                InlineKeyboardButton("⚠️ Đã thanh lý", callback_data="status:disposed"),
-                InlineKeyboardButton("🏷️ Chưa dán tem", callback_data="status:no_label"),
-            ],
-        ]
+        status_kb = status_keyboard()
         await context.bot.send_message(
             chat_id=query.message.chat_id,
             text="⚡ *Chọn trạng thái thiết bị:*",
@@ -1127,14 +1141,8 @@ async def handle_status_choice(update: Update, context: ContextTypes.DEFAULT_TYP
     await query.answer()
 
     status_data = query.data
-    status_map = {
-        "status:active":   "Đang hoạt động",
-        "status:inactive": "Ngưng hoạt động",
-        "status:disposed": "Đã thanh lý",
-        "status:no_label": "Chưa dán tem",
-    }
-    chosen_status = status_map.get(status_data, "—")
-    
+    chosen_status = STATUS_BY_CALLBACK.get(status_data, "—")
+
     if "kv" not in context.user_data:
         context.user_data["kv"] = {}
     context.user_data["kv"]["status"] = chosen_status
@@ -1240,14 +1248,33 @@ async def _send_equipment_qr(
     kv: dict,
     bot_username: str = "",
 ) -> bool:
-    """Send one QR photo. Best-effort: never raises into the save flow."""
+    """Send the printable label (with QR) for one record.
+
+    Best-effort: never raises into the save flow. Falls back to the plain QR
+    photo when the label cannot be rendered, so the operator always gets a code
+    to stick on the machine.
+    """
     try:
         if not bot_username:
             bot_username = await qr_service.resolve_bot_username_async(context)
-        result = qr_service.format_equipment_qr(kv, bot_username)
-        if not result:
+
+        result = label_service.format_equipment_label(kv, bot_username)
+        if result:
+            buffer, caption = result
+            await context.bot.send_document(
+                chat_id=chat_id,
+                document=buffer,
+                filename=buffer.name,
+                caption=caption,
+                parse_mode="HTML",
+            )
+            return True
+
+        # Label disabled/unavailable — fall back to the plain QR image.
+        fallback = qr_service.format_equipment_qr(kv, bot_username)
+        if not fallback:
             return False
-        buffer, caption = result
+        buffer, caption = fallback
         await context.bot.send_photo(
             chat_id=chat_id,
             photo=buffer,
@@ -1256,7 +1283,7 @@ async def _send_equipment_qr(
         )
         return True
     except Exception as exc:
-        logging.warning(f"[QR] Could not send equipment QR: {exc}")
+        logging.warning(f"[LABEL] Could not send equipment label: {exc}")
         return False
 
 
@@ -1539,21 +1566,15 @@ async def _ask_next_field(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
     progress   = f"{idx + 1}/{len(FIELDS)}"
 
     if key == "status":
-        keyboard = [
-            [
-                InlineKeyboardButton("🟢 Đang hoạt động", callback_data="status:active"),
-                InlineKeyboardButton("🔴 Ngưng hoạt động", callback_data="status:inactive"),
-            ],
-            [
-                InlineKeyboardButton("⚠️ Đã thanh lý", callback_data="status:disposed"),
-                InlineKeyboardButton("🏷️ Chưa dán tem", callback_data="status:no_label"),
-            ],
+        keyboard = status_keyboard()
+        keyboard.append(
             [
                 InlineKeyboardButton("↩️ Giữ nguyên", callback_data="status:keep"),
                 InlineKeyboardButton("⏭️ Bỏ qua", callback_data="edit:skip"),
-            ],
-            *(_picker_shortcut_row() if picker_allowed else []),
-        ]
+            ]
+        )
+        if picker_allowed:
+            keyboard += _picker_shortcut_row()
         await context.bot.send_message(
             chat_id=chat_id,
             text=(
@@ -1665,17 +1686,10 @@ async def _prompt_field(
     text = f"📝 <b>{label}</b>\n\nHiện tại: <code>{current}</code>\n\nNhập giá trị mới:"
 
     if key == "status":
-        keyboard = [
-            [
-                InlineKeyboardButton("🟢 Đang hoạt động", callback_data="status:active"),
-                InlineKeyboardButton("🔴 Ngưng hoạt động", callback_data="status:inactive"),
-            ],
-            [
-                InlineKeyboardButton("⚠️ Đã thanh lý", callback_data="status:disposed"),
-                InlineKeyboardButton("🏷️ Chưa dán tem", callback_data="status:no_label"),
-            ],
-            [InlineKeyboardButton("↩️ Quay lại danh sách", callback_data=CB_PICK_DONE)],
-        ]
+        keyboard = status_keyboard()
+        keyboard.append(
+            [InlineKeyboardButton("↩️ Quay lại danh sách", callback_data=CB_PICK_DONE)]
+        )
         markup = InlineKeyboardMarkup(keyboard)
     else:
         markup = InlineKeyboardMarkup(
@@ -1700,23 +1714,22 @@ async def handle_pick_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     kind, idx = _picker.parse_pick_target(data)
 
     if kind == "done":
-        # If a field is open (picker_index set) we came from a field prompt;
-        # otherwise the menu was a detour from the sequential loop, so resume it.
-        if context.user_data.get("picker_index") is not None:
-            context.user_data.pop("picker_index", None)
-            return await _show_correction_summary(context, query.message.chat_id)
-
+        # "Xong, lưu lại" must always go straight to the summary. Previously it
+        # fell through to the sequential loop when no field was open, so the
+        # user had to skip all six fields before the save button appeared.
         context.user_data.pop("picker_index", None)
-        return await _ask_next_field(context, query.message.chat_id)
+        return await _show_correction_summary(context, query.message.chat_id)
 
     if kind == "restart":
         context.user_data.pop("picker_index", None)
         context.user_data["field_index"] = 0
+        # Stay in the menu: "sửa từ đầu" in a menu-driven flow means starting
+        # over from the list, not being marched through every field again.
         await query.edit_message_text(
-            "🔁 <b>Sửa lại từ đầu...</b>\n\nGửi <code>-</code> nếu muốn giữ nguyên.",
+            "🔁 <b>Sửa lại từ đầu.</b> Chọn trường cần sửa:",
             parse_mode="HTML",
         )
-        return await _ask_next_field(context, query.message.chat_id)
+        return await _show_field_picker(context, query.message.chat_id)
 
     if kind == "menu":
         return await _show_field_picker(
@@ -1800,13 +1813,7 @@ async def handle_status_callback(update: Update, context: ContextTypes.DEFAULT_T
     await query.answer()
 
     status_data = query.data
-    status_map = {
-        "status:active":   "Đang hoạt động",
-        "status:inactive": "Ngưng hoạt động",
-        "status:disposed": "Đã thanh lý",
-        "status:no_label": "Chưa dán tem",
-    }
-    
+
     idx = context.user_data["field_index"]
     kv = context.user_data["kv"]
     label, key = FIELDS[idx]
@@ -1816,7 +1823,7 @@ async def handle_status_callback(update: Update, context: ContextTypes.DEFAULT_T
         note = f"↩️ Giữ nguyên <b>{label}</b>: <code>{html.escape(chosen_status)}</code>"
         await query.edit_message_text(text=note, parse_mode="HTML")
     else:
-        chosen_status = status_map.get(status_data, "—")
+        chosen_status = STATUS_BY_CALLBACK.get(status_data, "—")
         kv[key] = chosen_status
         context.user_data["kv"] = kv
         note = f"✔️ Đã cập nhật <b>{label}</b>: <code>{html.escape(chosen_status)}</code>"
@@ -2021,13 +2028,12 @@ async def handle_manual_save_confirmation(update: Update, context: ContextTypes.
     await query.answer()
 
     if query.data == CB_MANUAL_EDIT:
-        # Restart field loop from the beginning
-        context.user_data["field_index"] = 0
+        # Back to the field menu (same reasoning as the /f flow).
         await query.edit_message_text(
-            "🔁 *Sửa lại từ đầu...*\n\nGửi `-` nếu muốn giữ nguyên.",
-            parse_mode="Markdown",
+            "🔁 <b>Sửa lại.</b> Chọn trường cần sửa:",
+            parse_mode="HTML",
         )
-        return await _ask_next_field(context, query.message.chat_id)
+        return await _show_field_picker(context, query.message.chat_id)
 
     # ── CB_MANUAL_SAVE: append new row to Google Sheets ──
     if context.user_data.get("sheets_saved"):
@@ -2167,6 +2173,11 @@ async def handle_find_edit_choice(update: Update, context: ContextTypes.DEFAULT_
     context.user_data["processing_time"] = "—"
     context.user_data["field_index"]    = 0
     context.user_data["is_find_edit"]   = True   # signals save → update, not append
+    # Keep everything the save step needs. `find_row_index` was set by /f but the
+    # edit flow used to carry over only `find_kv`, so a rebuild lost the target
+    # row and "Lưu" failed until the user walked the whole field list.
+    context.user_data.setdefault("find_row_index", None)
+    context.user_data.setdefault("find_mmtb_code", _get_kv(context.user_data["kv"], "Mã MMTB"))
 
     # Straight to the field menu: the record already exists, so the user knows
     # which value is wrong and should not have to skip the other five.
@@ -2185,13 +2196,13 @@ async def handle_find_save_confirmation(update: Update, context: ContextTypes.DE
     await query.answer()
 
     if query.data == CB_FIND_EDIT_AGAIN:
-        # Restart the field loop from the beginning
-        context.user_data["field_index"] = 0
+        # Back to the field menu — the record exists, so re-editing means
+        # picking a field, not being walked through all six again.
         await query.edit_message_text(
-            "🔁 *Sửa lại từ đầu...*\n\nGửi `-` nếu muốn giữ nguyên.",
-            parse_mode="Markdown",
+            "🔁 <b>Sửa lại.</b> Chọn trường cần sửa:",
+            parse_mode="HTML",
         )
-        return await _ask_next_field(context, query.message.chat_id)
+        return await _show_field_picker(context, query.message.chat_id)
 
     # ── CB_FIND_SAVE: write corrected data back to the same sheet row ──
     if context.user_data.get("sheets_saved"):
@@ -2207,8 +2218,42 @@ async def handle_find_save_confirmation(update: Update, context: ContextTypes.DE
     )
 
     kv        = context.user_data["kv"]
-    row_index = context.user_data.get("find_row_index")
     mmtb_code = context.user_data.get("find_mmtb_code", "")
+
+    # Resolve the row at save time instead of trusting a value stashed much
+    # earlier. `find_row_index` is only set by /f; flows that rebuild kv (e.g.
+    # "sửa từ đầu", or a menu edit) could reach here with it missing, and the
+    # update then failed with "Cập nhật thất bại" — which looked like the save
+    # button doing nothing until the user pressed "bỏ qua" through all fields.
+    row_index = context.user_data.get("find_row_index")
+    if not row_index:
+        try:
+            fresh = await sheet_service.lookup_row_by_mmtb_raise_errors(
+                _get_kv(kv, "Mã MMTB") or mmtb_code
+            )
+        except Exception:
+            logging.exception("[FIND_UPDATE] Row lookup failed")
+            fresh = None
+
+        if fresh:
+            row_index = fresh.get("row_index")
+            context.user_data["find_row_index"] = row_index
+            mmtb_code = mmtb_code or fresh.get("kv", {}).get("Mã MMTB", "")
+            context.user_data["find_mmtb_code"] = mmtb_code
+            logging.info(f"[FIND_UPDATE] Resolved row {row_index} from sheet at save time.")
+
+    if not row_index:
+        await context.bot.send_message(
+            chat_id=query.message.chat_id,
+            text=(
+                f"⚠️ Không xác định được dòng cần cập nhật cho mã "
+                f"<code>{html.escape(mmtb_code or '—')}</code>.\n\n"
+                "Kiểm tra lại mã MMTB rồi dùng /f để sửa."
+            ),
+            parse_mode="HTML",
+        )
+        context.user_data.clear()
+        return ConversationHandler.END
 
     logging.info(
         f"[BOT] Updating sheet row {row_index} for Mã MMTB '{mmtb_code}' "
@@ -3219,6 +3264,7 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("help",   help_cmd))
     app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(CommandHandler("qr",     qr_cmd))
+    app.add_handler(CommandHandler("the",    qr_cmd))
 
     # ── QR deep-link inline buttons (edit / re-send label) ────────────────────
     app.add_handler(CallbackQueryHandler(handle_qr_callback, pattern="^qr_(edit|again):"))

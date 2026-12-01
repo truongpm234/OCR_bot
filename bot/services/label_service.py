@@ -1,0 +1,448 @@
+"""Printable equipment label: the machine's data plus a scannable QR code.
+
+What the label is for
+---------------------
+An operator prints it on plain paper, cuts it out and tapes it on the machine.
+Anyone can then read the six fields by eye, and scanning the QR opens the bot
+on that asset (``https://t.me/<bot>?start=<Mã MMTB>``) or, offline, shows the
+payload text embedded in the code.
+
+Layout (black on white — printed on any mono laser printer)
+-----------------------------------------------------------
+    +--------------------------------------+
+    | THẺ THIẾT BỊ                         |
+    | TÊN MMTB   Nguyên hàn máy hàn ...    |
+    | MÃ MMTB    B22402382                 |
+    | MODEL      1500TA3 (AH) 4 ASAW1250   |
+    | XƯỞNG AH2        VỊ TRÍ  B11-12      |
+    | TRẠNG THÁI Đang hoạt động            |
+    | KIỂM TRA   01/12/2026                |
+    |            +----------+              |
+    |            |   QR     |  Quét để     |
+    |            |  3 x 3cm |  tra cứu     |
+    |            +----------+              |
+    +--------------------------------------+
+
+Physical size
+-------------
+The QR box is emitted at exactly :data:`QR_PRINT_CM` centimetres at
+:data:`PRINT_DPI`, so "print at 100% scale" yields a 3x3 cm code. A quiet zone
+of 4 modules is kept inside the white square, as the QR spec requires.
+
+Contract
+--------
+Same as :mod:`bot.services.qr_service`: every function is best-effort and
+returns ``None`` instead of raising, so a broken label can never break a save.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import os
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+from bot.services.qr_service import (
+    _get_field,
+    _is_enabled as _qr_is_enabled,
+    build_qr_image,
+    resolve_bot_username,
+)
+from bot.services.text_utils import normalize_position
+
+logger = logging.getLogger(__name__)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Configuration
+# ─────────────────────────────────────────────────────────────────────────────
+
+#: Rendered resolution. 300 DPI is the usual laser-printer setting; printing the
+#: image at "100% / actual size" then gives a physically correct 3x3 cm QR.
+PRINT_DPI = 300
+
+#: The QR code must measure this many centimetres when printed at PRINT_DPI.
+QR_PRINT_CM = float(os.getenv("LABEL_QR_CM", "3.0"))
+
+#: Pixels per centimetre at the configured DPI.
+_PX_PER_CM = PRINT_DPI / 2.54
+
+#: QR spec: the quiet zone must be at least 4 modules wide. Small printed codes
+#: need it, so we ask qrcode for border=4 explicitly.
+QR_BORDER_MODULES = 4
+
+#: Error correction. "Q" (~25% recovery) tolerates a small, scuffed, taped-over
+#: printed label far better than the default "M", at ~10% more modules.
+QR_ERROR_LEVEL = "Q"
+
+#: Repository fonts (see assets/fonts/README.md for the licence).
+_FONT_DIR = Path(__file__).resolve().parents[2] / "assets" / "fonts"
+_DEFAULT_FONT = _FONT_DIR / "OpenSans-Regular.ttf"
+_DEFAULT_FONT_BOLD = _FONT_DIR / "OpenSans-Bold.ttf"
+
+#: Fields drawn on the label, in order: (sheet column name, display label).
+LABEL_FIELDS: Tuple[Tuple[str, str], ...] = (
+    ("machine_name", "TÊN MMTB"),
+    ("Mã MMTB", "MÃ MMTB"),
+    ("Model", "MODEL"),
+    ("Xưởng", "XƯỞNG"),
+    ("Vị trí", "VỊ TRÍ"),
+    ("status", "TRẠNG THÁI"),
+    ("NGÀY KIỂM TRA", "KIỂM TRA"),
+)
+
+EMPTY_MARK = "—"
+
+
+def _label_enabled() -> bool:
+    """``LABEL_ENABLED`` is re-read per call so it can be toggled at runtime.
+
+    ``QR_ENABLED=false`` also disables the label: it *contains* a QR code, so
+    honouring the operator's master switch is the least surprising behaviour
+    (one flag turns image sending off everywhere).
+    """
+    if not _qr_is_enabled():
+        return False
+    return os.getenv("LABEL_ENABLED", "true").strip().lower() not in ("false", "0", "no")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Fonts
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _font_candidates(bold: bool) -> list:
+    """Ordered font files to try: env override, bundled, then common system ones."""
+    env_key = "LABEL_FONT_BOLD_PATH" if bold else "LABEL_FONT_PATH"
+    explicit = os.getenv(env_key, "").strip()
+
+    names = ["OpenSans-Bold.ttf", "OpenSans-Regular.ttf"] if bold else ["OpenSans-Regular.ttf"]
+    bundled = [_FONT_DIR / name for name in names]
+
+    # Last resort on a host where the bundled files were not deployed.
+    system = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+    ]
+
+    ordered = []
+    if explicit:
+        ordered.append(Path(explicit))
+    ordered.extend(bundled)
+    ordered.extend(Path(p) for p in system)
+    return ordered
+
+
+def load_font(size: int, bold: bool = False):
+    """Load a TrueType font at ``size``, degrading to Pillow's default font."""
+    from PIL import ImageFont
+
+    for path in _font_candidates(bold):
+        try:
+            if path.is_file():
+                return ImageFont.truetype(str(path), size)
+        except Exception as exc:
+            logger.debug(f"[LABEL] Font {path} unusable: {exc}")
+
+    logger.warning(
+        "[LABEL] No TrueType font found — falling back to Pillow's default font. "
+        "Vietnamese diacritics will be missing. Deploy assets/fonts/ or set "
+        "LABEL_FONT_PATH."
+    )
+    return ImageFont.load_default()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# QR block
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _qr_pixel_size() -> int:
+    """Side length of the printed QR square, in pixels at PRINT_DPI."""
+    return int(round(QR_PRINT_CM * _PX_PER_CM))
+
+
+def build_qr_block(payload: str) -> Optional[Any]:
+    """Render ``payload`` as a square, print-ready, black-on-white RGB image.
+
+    The QR is drawn at the module size that makes it fill ``QR_PRINT_CM``
+    centimetres, so no resampling (which blurs module edges and breaks scanning)
+    is needed afterwards.
+    """
+    try:
+        import qrcode
+        from PIL import Image
+    except Exception as exc:  # pragma: no cover - depends on environment
+        logger.warning(f"[LABEL] qrcode/Pillow unavailable ({exc}); label disabled.")
+        return None
+
+    if not payload or not payload.strip():
+        return None
+
+    target_px = _qr_pixel_size()
+
+    try:
+        # `get_matrix()` tells us the module count for the chosen error level.
+        probe = qrcode.QRCode(error_correction=_error_level(), border=QR_BORDER_MODULES)
+        probe.add_data(payload)
+        probe.make(fit=True)
+        modules = max(probe.modules_count, 21) + QR_BORDER_MODULES * 2
+
+        # Integer box size keeps every module a whole number of pixels.
+        box = max(1, target_px // modules)
+
+        qr = qrcode.QRCode(
+            version=None,
+            error_correction=_error_level(),
+            box_size=box,
+            border=QR_BORDER_MODULES,
+        )
+        qr.add_data(payload)
+        qr.make(fit=True)
+        image = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+
+        # Square it off and scale to the exact printed size (nearest neighbour
+        # keeps module edges crisp; LANCZOS would blur them).
+        image = image.resize((target_px, target_px), Image.NEAREST)
+        return image
+    except Exception as exc:
+        logger.warning(f"[LABEL] Could not build QR block: {exc}")
+        return None
+
+
+def _error_level():
+    import qrcode.constants as qc
+
+    return {
+        "L": qc.ERROR_CORRECT_L,
+        "M": qc.ERROR_CORRECT_M,
+        "Q": qc.ERROR_CORRECT_Q,
+        "H": qc.ERROR_CORRECT_H,
+    }.get(QR_ERROR_LEVEL, qc.ERROR_CORRECT_Q)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Label rendering
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _label_values(kv: Optional[Dict[str, Any]]) -> list:
+    """``[(display label, value), ...]`` in label order, blanks as ``—``."""
+    out = []
+    for key, display in LABEL_FIELDS:
+        value = _get_field(kv, key)
+        if key == "Vị trí":
+            value = normalize_position(value) or value
+        out.append((display, value or EMPTY_MARK))
+    return out
+
+
+def build_label_image(
+    kv: Optional[Dict[str, Any]],
+    bot_username: str = "",
+) -> Optional[io.BytesIO]:
+    """Render one equipment label to a PNG buffer, or ``None`` when impossible."""
+    if not _label_enabled():
+        return None
+    if not kv:
+        return None
+
+    try:
+        from PIL import Image, ImageDraw
+    except Exception as exc:  # pragma: no cover
+        logger.warning(f"[LABEL] Pillow unavailable ({exc}); label disabled.")
+        return None
+
+    payload = _signature_payload(kv, bot_username)
+    qr_img = build_qr_block(payload)
+
+    # Geometry, all in pixels at PRINT_DPI (1 cm = 118 px).
+    px = _PX_PER_CM
+    margin = int(px * 0.45)
+    pad = int(px * 0.25)
+    qr_px = qr_img.width if qr_img is not None else 0
+
+    title_font = load_font(int(px * 0.42), bold=True)
+    label_font = load_font(int(px * 0.30), bold=True)
+    value_font = load_font(int(px * 0.36))
+    hint_font = load_font(int(px * 0.26))
+    code_font = load_font(int(px * 0.44), bold=True)
+
+    values = _label_values(kv)
+    code_value = _get_field(kv, "Mã MMTB")
+
+    # ── Measure the text block ────────────────────────────────────────────
+    scratch = Image.new("RGB", (10, 10), "white")
+    meas = ImageDraw.Draw(scratch)
+
+    # The label column is as wide as the widest field name, plus a gap, so
+    # "TRẠNG THÁI" can never overlap its value.
+    label_col = max(meas.textlength(d, font=label_font) for d, _v in values)
+    label_col = int(label_col + px * 0.28)
+
+    text_width = int(px * 4.7)          # value column width
+    line_gap = int(px * 0.14)
+
+    rows = []
+    for display, value in values:
+        # Wrap long values (machine names are long) instead of clipping them.
+        wrapped = _wrap(meas, value, value_font, text_width)
+        rows.append((display, wrapped))
+
+    text_height = int(px * 0.62)        # title
+    for _display, wrapped in rows:
+        text_height += len(wrapped) * (int(px * 0.44) + line_gap)
+
+    qr_gap = int(px * 0.45) if qr_px else 0
+    content_width = label_col + text_width + qr_px + qr_gap
+
+    # Height must fit whichever is taller: the text block, or the QR plus its
+    # caption underneath (otherwise the caption or QR is clipped at the edge).
+    qr_band = (int(px * 0.75) + qr_px + int(px * 0.10) + int(px * 0.32)) if qr_px else 0
+    content_height = max(text_height, qr_band, int(px * 1.2))
+
+    canvas_w = margin * 2 + content_width
+    canvas_h = margin * 2 + content_height
+    image = Image.new("RGB", (canvas_w, canvas_h), "white")
+    draw = ImageDraw.Draw(image)
+
+    # ── Title ─────────────────────────────────────────────────────────────
+    y = margin
+    draw.text((margin, y), "THẺ THIẾT BỊ", font=title_font, fill="black")
+    y += int(px * 0.58)
+
+    draw.line(
+        [(margin, y), (canvas_w - margin, y)],
+        fill="black",
+        width=max(1, int(px * 0.03)),
+    )
+    y += int(px * 0.16)
+
+    # ── Field rows ────────────────────────────────────────────────────────
+    for display, wrapped in rows:
+        draw.text((margin, y), display, font=label_font, fill="black")
+        font = code_font if display == "MÃ MMTB" else value_font
+        for i, line in enumerate(wrapped):
+            line_y = y + i * (int(px * 0.44) + line_gap)
+            draw.text((margin + label_col, line_y), line, font=font, fill="black")
+        y += len(wrapped) * (int(px * 0.44) + line_gap)
+
+    # ── QR band (top-right, vertically centred) ───────────────────────────
+    if qr_img is not None:
+        qr_x = canvas_w - margin - qr_px
+        qr_y = margin + int(px * 0.75)
+        image.paste(qr_img, (qr_x, qr_y))
+
+        hint = f"Quét để tra cứu ({QR_PRINT_CM:g}×{QR_PRINT_CM:g}cm)"
+        hint_w = draw.textlength(hint, font=hint_font)
+        draw.text(
+            ((qr_x + qr_px / 2) - hint_w / 2, qr_y + qr_px + int(px * 0.10)),
+            hint,
+            font=hint_font,
+            fill="black",
+        )
+
+    # ── Outer border, so cutting it out is easy and looks deliberate ──────
+    draw.rectangle(
+        [(1, 1), (canvas_w - 2, canvas_h - 2)],
+        outline="black",
+        width=max(1, int(px * 0.04)),
+    )
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", dpi=(PRINT_DPI, PRINT_DPI))
+    buffer.seek(0)
+    buffer.name = f"the_{code_value or 'thiet_bi'}.png".replace("/", "_")
+    return buffer
+
+
+def _wrap(draw, text: str, font, max_width: int) -> list:
+    """Greedy word wrap that also hard-splits words longer than the line."""
+    if not text:
+        return [EMPTY_MARK]
+
+    words = str(text).split()
+    if not words:
+        return [EMPTY_MARK]
+
+    lines: list = []
+    current = ""
+    for word in words:
+        candidate = f"{current} {word}".strip()
+        if draw.textlength(candidate, font=font) <= max_width:
+            current = candidate
+            continue
+
+        if current:
+            lines.append(current)
+            current = ""
+
+        # A single word longer than the line: break it by characters.
+        while draw.textlength(word, font=font) > max_width:
+            cut = len(word)
+            while cut > 1 and draw.textlength(word[:cut], font=font) > max_width:
+                cut -= 1
+            lines.append(word[:cut])
+            word = word[cut:]
+        current = word
+
+    if current:
+        lines.append(current)
+
+    return lines or [EMPTY_MARK]
+
+
+def _signature_payload(kv: Optional[Dict[str, Any]], bot_username: str) -> str:
+    """QR payload: the bot deep link, falling back to plain readable text.
+
+    The link is preferred because scanning it with a phone camera opens the bot
+    on this exact asset (the sheet is the single source of truth, so the data
+    shown is always current). Without a known username we still embed the six
+    fields so an offline scan shows the information printed on the label.
+    """
+    from bot.services.qr_service import build_qr_payload, build_telegram_link
+
+    code = _get_field(kv, "Mã MMTB")
+    link = build_telegram_link(bot_username, code)
+    if link:
+        return link
+    return build_qr_payload(kv, bot_username="")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# High-level entry points (never raise)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def format_equipment_label(
+    kv: Optional[Dict[str, Any]],
+    bot_username: str = "",
+) -> Optional[Tuple[io.BytesIO, str]]:
+    """Return ``(label_png, caption)`` for one record, or ``None``."""
+    if not _label_enabled():
+        return None
+    try:
+        buffer = build_label_image(kv, bot_username)
+        if buffer is None:
+            return None
+        return buffer, build_label_caption(kv)
+    except Exception as exc:
+        logger.warning(f"[LABEL] format_equipment_label failed: {exc}")
+        return None
+
+
+def build_label_caption(kv: Optional[Dict[str, Any]]) -> str:
+    """HTML caption sent with the label photo (Telegram, ``parse_mode='HTML'``)."""
+    import html as _html
+
+    code = _get_field(kv, "Mã MMTB")
+    safe = _html.escape(code) if code else "chưa có mã"
+    return (
+        f"🖨️ <b>Thẻ in thiết bị — <code>{safe}</code></b>\n\n"
+        f"In ở <b>khổ 100%</b> (300 DPI) để mã QR đúng "
+        f"<b>{QR_PRINT_CM:g}×{QR_PRINT_CM:g} cm</b>.\n"
+        "Dán lên máy, sau đó chỉ cần quét QR là ra thông tin thiết bị."
+    )

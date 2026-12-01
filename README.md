@@ -49,7 +49,7 @@ This project delivers a dual-service architecture:
 - **Manual Equipment Addition (`/n`)**: Enter asset tags manually without a photo. Supports skipping unlabelled equipment, automatically storing `CHƯA CÓ MÃ`.
 - **Equipment Code Validation**: Validates all asset IDs against the factory code standard (`^B\d{8}$` — capital letter `B` followed by exactly 8 digits). Warnings let users correct mistakes or intentionally force-save non-standard tags.
 - **Sheet Duplicate Prevention**: Queries Google Sheets before persisting any record to prevent duplicate entries, warning the operator if a record with the same `Mã MMTB` already exists.
-- **Per-Equipment QR Labels (NEW)**: Every successful save also returns a **QR code** for that machine (batch saves get one combined grid image). The QR is a two-line payload: line 1 is self-contained plain text that any phone camera reads **offline**, line 2 is a Telegram deep link that opens the bot on the *live* sheet row. A scan also offers **Sửa thiết bị này** (jump straight into the `/f` edit flow) and **Gửi lại mã QR**. Labels can be re-issued any time with `/qr [mã_mmtb]`.
+- **Printable Equipment Labels (NEW)**: Every successful save returns a **printable label PNG** for that machine — the six data fields plus the inspection date, and a QR code emitted at **exactly 3x3 cm** at 300 DPI (print at 100% scale). Tape it on the machine; scanning the QR opens the bot on that asset's live sheet row. Re-issue any time with `/the [mã_mmtb]` (alias `/qr`). The QR stays scannable when printed small: error correction level **Q** (~25% recovery) and the full 4-module quiet zone. Vietnamese diacritics are rendered with a bundled Open Sans font (Apache-2.0, see `assets/fonts/`), so the label looks identical on Windows and on the Linux container. Set `LABEL_ENABLED=false` to go back to the plain QR photo. Batch saves still get one combined grid image.
 
 
 ### Extracted Machine Tag Fields
@@ -61,13 +61,13 @@ This project delivers a dual-service architecture:
 | **Model** | `Model` | `TTC-500T`, `MZ-1000`, `HAAS ST-10` | Model number or machinery specification |
 | **Xưởng** | `Xưởng` | `AH6`, `Xưởng AH2`, `Phân xưởng 1` | Production workshop or department |
 | **Vị trí** | `Vị trí` | `RHT1`, `B16`, `C12 (AH2)` | Plant column, grid coordinate, or line position |
-| **Trạng thái** | `status` | `Đang hoạt động`, `Ngưng hoạt động`, `Đã thanh lý`, `Chưa dán tem` | Operational status selected by the operator |
+| **Trạng thái** | `status` | `Đang hoạt động`, `Ngưng hoạt động`, `Đã thanh lý`, `Chưa dán tem`, `Không xác định` | Operational status selected by the operator (choose `Không xác định` when it is not known or not legible) |
 
 ### Output Format
 - **Telegram Preview**: Clean Markdown card with emoji badges, execution timing, and expandable raw JSON inspection block.
-- **Telegram QR Photo**: A PNG label (single) or a 3-column grid (batch), sent only **after** the row is confirmed written.
-- **Google Sheets Tabular Columns** (8 columns, A–H):
-  `[TÊN MMTB, Mã MMTB, MODEL, XƯỞNG, VỊ TRÍ, TRẠNG THÁI, NOTE, QRCODE]`
+- **Telegram Label**: A printable PNG (single) or a 3-column grid (batch), sent only **after** the row is confirmed written.
+- **Google Sheets Tabular Columns** (9 columns, A–I):
+  `[TÊN MMTB, Mã MMTB, MODEL, XƯỞNG, VỊ TRÍ, TRẠNG THÁI, NOTE, QRCODE, NGÀY KIỂM TRA]`
 
 ### Sheets Write Contract
 The save path distinguishes exactly three outcomes, and every call site handles all of them:
@@ -80,10 +80,11 @@ The save path distinguishes exactly three outcomes, and every call site handles 
 
 Guarantees enforced by `tests/test_sheet_write_contract.py`:
 - Duplicate detection scans the **whole** sheet (not a 100-row window) and also the current batch.
-- The header is upgraded to 8 columns **in place** and is **never shrunk**.
+- The header is upgraded to 9 columns **in place** and is **never shrunk**.
 - `NOTE` (G) is written empty on insert and **never** touched by the `/f` edit flow (which writes A–F only).
 - `QRCODE` (H) holds `https://t.me/<bot>?start=<Mã MMTB>`, so scanning the sheet itself also works.
-- A QR is **only** issued for rows that were actually written.
+- `NGÀY KIỂM TRA` (I) defaults to today (`dd/mm/yyyy`, factory timezone) on insert and is printed on the label. It is **not** overwritten by the `/f` edit flow, so the operator can back-date it.
+- A label is **only** issued for rows that were actually written.
 
 ### QR Payload
 ```
@@ -139,6 +140,7 @@ Bot: 🗂️ Raw JSON:
 Bot: ⚡ Chọn trạng thái thiết bị:
      [ 🟢 Đang hoạt động ]  [ 🔴 Ngưng hoạt động ]
      [ ⚠️ Đã thanh lý ]     [ 🏷️ Chưa dán tem ]
+     [ ❔ Không xác định ]
 
 User clicks: [ 🟢 Đang hoạt động ]
 

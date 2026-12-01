@@ -29,6 +29,7 @@ COLUMN_TO_KV_KEY: Dict[int, str] = {
     5: "status",
     6: "note",
     7: "qrcode",
+    8: "NGÀY KIỂM TRA",
 }
 
 

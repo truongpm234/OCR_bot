@@ -33,12 +33,19 @@ class FakeBot:
     def __init__(self):
         self.messages = []
         self.photos = []
+        self.documents = []
 
     async def send_message(self, chat_id=None, text="", **kwargs):
         self.messages.append({"chat_id": chat_id, "text": text, **kwargs})
 
     async def send_photo(self, chat_id=None, photo=None, caption="", **kwargs):
         self.photos.append({"chat_id": chat_id, "caption": caption})
+        return True
+
+    async def send_document(self, chat_id=None, document=None, caption="", **kwargs):
+        self.documents.append(
+            {"chat_id": chat_id, "caption": caption, "name": kwargs.get("filename")}
+        )
         return True
 
     async def get_me(self):
@@ -153,15 +160,32 @@ async def test_force_flag_is_forwarded(ctx, fake_sheet, monkeypatch):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-async def test_send_equipment_qr_sends_photo(ctx):
+async def test_send_equipment_qr_sends_the_printable_label(ctx):
+    """The save flow must deliver the printable label, not a bare QR."""
     ok = await initbot._send_equipment_qr(ctx, 1, KV)
 
     assert ok is True
+    assert len(ctx.bot.documents) == 1
+    assert "B22402081" in ctx.bot.documents[0]["caption"]
+    assert ctx.bot.documents[0]["name"].endswith(".png")
+
+
+async def test_send_equipment_qr_falls_back_to_photo_when_label_disabled(
+    ctx, monkeypatch
+):
+    """LABEL_ENABLED=false keeps the old QR-only behaviour."""
+    monkeypatch.setenv("LABEL_ENABLED", "false")
+
+    ok = await initbot._send_equipment_qr(ctx, 1, KV)
+
+    assert ok is True
+    assert len(ctx.bot.documents) == 0
     assert len(ctx.bot.photos) == 1
-    assert "B22402081" in ctx.bot.photos[0]["caption"]
 
 
-async def test_send_equipment_qr_survives_send_photo_failure(ctx):
+async def test_send_equipment_qr_survives_send_photo_failure(ctx, monkeypatch):
+    monkeypatch.setenv("LABEL_ENABLED", "false")
+
     async def _boom(**kwargs):
         raise RuntimeError("telegram down")
 
