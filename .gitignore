@@ -24,6 +24,9 @@ cloudflare/.wrangler/
 # Service-account key. Never commit the FILE — on Render (and any other
 # ephemeral host) the key is supplied through GOOGLE_SHEETS_CREDENTIALS_JSON.
 credentials.json
+# Derived single-line copy of credentials.json for pasting into the Render
+# dashboard (scratch/render_gcp_json_oneline.txt). Contains the private key.
+scratch/render_gcp_json_oneline.txt
 
 # NOTE: workshops.json is intentionally NOT ignored.
 # It only holds Telegram user_id → workshop/location defaults (no secrets) and
