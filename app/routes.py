@@ -5,6 +5,7 @@ from fastapi import APIRouter, File, UploadFile, HTTPException, status
 from google.genai.errors import APIError
 
 from app.schemas import OCRResponse, OCRResult, HealthResponse
+from app.config import PADDLE_ENABLED
 from app.helpers import (
     validate_upload_paddle,
     optimize_image_bytes,
@@ -30,22 +31,30 @@ router = APIRouter()
     summary="Service Health Check"
 )
 async def health_check():
-    """Performs a health check on the FastAPI application, environment loading,
-    and checks connection to both external Paddle and Gemini APIs.
+    """Health check for the app and the OCR engines that are configured.
+
+    An engine with no credentials is *inactive*, not failing. Probing it would
+    report ``degraded`` on every Gemini-only deployment -- which is the normal
+    setup (see render.yaml: PaddleOCR is not used) -- and a health check that is
+    always degraded is a health check nobody reads. Only enabled engines count.
     """
     logger.info("Health check requested.")
-    
-    # Verify downstream API connectivity in parallel
-    paddle_task = check_paddle_connectivity()
-    gemini_task = check_gemini_connectivity()
-    paddle_connected, gemini_connected = await asyncio.gather(paddle_task, gemini_task)
-    
-    if not paddle_connected:
-        logger.warning("Baidu Paddle OCR API is currently unreachable.")
+
+    # Verify downstream API connectivity in parallel, skipping inactive engines.
+    if PADDLE_ENABLED:
+        paddle_connected, gemini_connected = await asyncio.gather(
+            check_paddle_connectivity(), check_gemini_connectivity()
+        )
+        if not paddle_connected:
+            logger.warning("Baidu Paddle OCR API is currently unreachable.")
+    else:
+        gemini_connected = await check_gemini_connectivity()
+        paddle_connected = True  # not configured -> not a failure
+
     if not gemini_connected:
         logger.warning("Google Gemini API is currently unreachable.")
 
-    # Status is degraded if either downstream API fails connection checks
+    # Degraded only when a *configured* downstream API fails its check.
     status_val = "healthy" if (paddle_connected and gemini_connected) else "degraded"
 
     return HealthResponse(
