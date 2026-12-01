@@ -120,8 +120,9 @@ async def test_save_writes_a_coordinate_in_column_a_without_refusing(monkeypatch
     async def _lookup(code):
         return {"row_index": 5, "kv": {"Mã MMTB": code}}
 
-    async def _update(row_index, row_data, source="FIND_UPDATE"):
+    async def _update(row_index, row_data, source="FIND_UPDATE", changed_keys=None):
         written["row_data"] = row_data
+        written["changed_keys"] = changed_keys
         return True
 
     monkeypatch.setattr(initbot.sheet_service, "lookup_row_by_mmtb_raise_errors", _lookup)

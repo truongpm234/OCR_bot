@@ -8,7 +8,7 @@ import asyncio
 import httpx
 import logging
 from datetime import datetime
-from typing import Optional, Dict, List, Tuple
+from typing import Optional, Dict, List, Tuple, Iterable, Set
 from fastapi import HTTPException, status
 from pydantic import BaseModel, Field
 from PIL import Image, UnidentifiedImageError
@@ -1313,6 +1313,7 @@ def update_row_in_sheet_sync(
     row_index: int,
     row_data: list,
     source: str = "FIND_UPDATE",
+    changed_keys: Optional[Iterable[str]] = None,
 ) -> bool:
     """Updates a specific row in the Google Sheet in-place.
 
@@ -1321,6 +1322,12 @@ def update_row_in_sheet_sync(
         row_data:  List of cell values ordered as
                    [machine_name, ma_mmtb, model, xuong, vi_tri, status].
         source:    Human-readable caller label used in log messages.
+        changed_keys: When supplied, only the columns whose ``kv`` key is in
+                   this set are written. This is what keeps "edit Vị trí" from
+                   rewriting column A: an untouched column is left exactly as the
+                   sheet already has it, instead of being re-derived from ``kv``
+                   (where a missing/renamed key used to resolve to ``""`` or to a
+                   value borrowed from another column).
 
     Returns:
         True on success, False on error or when sheets are disabled.
@@ -1343,6 +1350,13 @@ def update_row_in_sheet_sync(
 
         # Never touch columns beyond the bot-owned range.
         payload = list(row_data)[:SHEET_UPDATE_COLUMN_COUNT]
+
+        if changed_keys is not None:
+            written = _write_only_changed_columns(
+                worksheet, row_index, payload, changed_keys, source
+            )
+            return written
+
         col_end = _col_letter(len(payload) - 1)
         cell_range = f"A{row_index}:{col_end}{row_index}"
 
@@ -1357,4 +1371,94 @@ def update_row_in_sheet_sync(
             f"[{source}] Error updating row {row_index}: {exc}", exc_info=True
         )
         return False
+
+
+#: ``kv`` keys that own each of the 6 bot-written columns, in A..F order.
+#: A single source of truth so a column can never be matched to the wrong key.
+UPDATE_COLUMN_KEYS: tuple = (
+    "machine_name",
+    "Mã MMTB",
+    "Model",
+    "Xưởng",
+    "Vị trí",
+    "status",
+)
+
+
+def _normalise_changed_keys(changed_keys: Iterable[str]) -> set:
+    """Normalise an operator-supplied set of edited ``kv`` keys.
+
+    Accepts both canonical keys (``machine_name``) and the spellings the bot
+    allows in ``kv`` (``TÊN MMTB``, ``vi tri``, ``MÁY`` ...) so a caller cannot
+    accidentally miss a column by using a different-but-equivalent name.
+    """
+    aliases = {}
+    for index, canonical in enumerate(UPDATE_COLUMN_KEYS):
+        names = {canonical, *KEY_MAPPING.get(canonical, [])}
+        if canonical == "machine_name":
+            names.update(MACHINE_NAME_ALIASES)
+        for name in names:
+            aliases[_normalize(name)] = index
+
+    changed = set()
+    for key in changed_keys:
+        if key is None:
+            continue
+        index = aliases.get(_normalize(str(key)))
+        if index is not None:
+            changed.add(index)
+    return changed
+
+
+def _write_only_changed_columns(
+    worksheet,
+    row_index: int,
+    payload: list,
+    changed_keys: Iterable[str],
+    source: str,
+) -> bool:
+    """Write just the columns the operator actually edited.
+
+    Columns are written one at a time so an untouched one is never even
+    addressed. A single ``update`` over a contiguous block would require
+    sending a value for every column in between, which is exactly how an edit
+    to ``Vị trí`` used to rewrite ``TÊN MMTB``.
+
+    Returns True when at least one column was written.
+    """
+    wanted = _normalise_changed_keys(changed_keys)
+    if not wanted:
+        # Nothing was edited: rewriting the row would only risk clobbering it.
+        logger.info(
+            f"[{source}] Row {row_index}: no column marked as changed — nothing written."
+        )
+        return True
+
+    cells = []
+    written_columns = []
+    for index in sorted(wanted):
+        if index >= len(payload):
+            continue
+        letter = _col_letter(index)
+        cells.append(
+            {
+                "range": f"{letter}{row_index}",
+                "values": [[payload[index]]],
+            }
+        )
+        written_columns.append(f"{letter}={payload[index]!r}")
+
+    if not cells:
+        logger.warning(
+            f"[{source}] Row {row_index}: changed columns are outside the "
+            f"bot-owned range A..{_col_letter(SHEET_UPDATE_COLUMN_COUNT - 1)}."
+        )
+        return False
+
+    worksheet.batch_update(cells)
+    logger.info(
+        f"[{source}] Row {row_index} updated (changed columns only) → "
+        + ", ".join(written_columns)
+    )
+    return True
 

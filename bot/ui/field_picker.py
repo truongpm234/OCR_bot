@@ -90,15 +90,23 @@ def picker_rows(
     fields: Iterable[Tuple[str, str]],
     values: Dict[str, str],
     resolve,
+    extra_fields: Sequence[Tuple[str, str]] = (),
 ) -> List[List[Tuple[str, str]]]:
     """Build the menu as ``[[(label, callback_data), ...], ...]`` rows.
 
     One row per field (so a long machine name cannot squeeze its neighbours),
     then a final row with Done / Restart. ``resolve(key) -> current value``
     hides how the kv dict is keyed.
+
+    ``extra_fields`` are appended **after** ``fields`` and get the next
+    ``pick:<index>`` slots. NOTE uses this: it belongs in the menu (the operator
+    may want to write or clear it) but must not be asked during the sequential
+    OCR review, where it would force a prompt for every photo.
     """
     rows: List[List[Tuple[str, str]]] = []
-    for i, (label, key) in enumerate(fields):
+    slots: List[Tuple[str, str]] = list(fields) + list(extra_fields)
+
+    for i, (label, key) in enumerate(slots):
         text = truncate_label(f"{label}: {short_value(resolve(key))}")
         rows.append([(text, f"{CB_PICK_PREFIX}{i}")])
 

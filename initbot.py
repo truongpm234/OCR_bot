@@ -232,11 +232,38 @@ FIELDS = [
     ("⚡ Trạng thái",    "status"),
 ]
 
+#: ``user_data`` key holding the set of ``kv`` keys the operator actually
+#: edited during this conversation. The sheet update writes only these columns,
+#: so fixing Vị trí can no longer rewrite TÊN MMTB (which the old code did
+#: because it always wrote the full A..F block, re-deriving every value).
+EDITED_KEYS = "edited_keys"
+
+
+def _mark_edited(context: ContextTypes.DEFAULT_TYPE, key: str) -> None:
+    """Remember that ``key`` was changed on purpose in this conversation."""
+    if not key:
+        return
+    edited = context.user_data.setdefault(EDITED_KEYS, set())
+    edited.add(key)
+
+
+def _edited_key_list(context: ContextTypes.DEFAULT_TYPE):
+    """The edited keys as a list, or ``None`` when nothing was tracked.
+
+    ``None`` preserves the old whole-row behaviour for flows that never call
+    :func:`_mark_edited` (e.g. an append, where a full block is correct).
+    """
+    edited = context.user_data.get(EDITED_KEYS)
+    if edited is None:
+        return None
+    return list(edited)
+
+
 #: NOTE is deliberately **not** in :data:`FIELDS`. Those six fields are the OCR
 #: card the operator confirms; NOTE is free text that belongs to the human, not
-#: to the photo, and `extract_row_data` writes column G empty unless a value is
-#: present. It gets its own opt-in step (:func:`_offer_note`) so an operator who
-#: has nothing to say is never forced through another prompt.
+#: to the photo. It is offered in the field menu (:data:`PICKER_FIELDS`) so the
+#: operator can write or clear column G on demand, and pressing "Lưu" never
+#: stops to ask about it — an untouched note keeps whatever the row already had.
 NOTE_KEY = "note"
 NOTE_LABEL = "📝 Ghi chú"
 #: Hard cap, matching the sheet cell's practical limit for a one-line note.
@@ -1431,6 +1458,12 @@ _NOTE_ASKED = "note_asked"
 async def _offer_note(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> int:
     """Ask whether this record needs a NOTE, then wait.
 
+    **No longer part of the save flow.** NOTE is now a normal choice in the
+    field menu (:func:`_show_field_picker`), so pressing "Lưu" writes the row
+    immediately — an operator with nothing to say is never interrupted. This
+    helper is kept (and still unit-tested) because it is the standalone
+    "write a note" prompt the menu's NOTE button reuses.
+
     NOTE (column G) is optional by design: the operator ticks it only when the
     machine needs a remark. Skipping writes an **empty string**, not a placeholder,
     so the sheet stays clean and ``extract_row_data`` inserts nothing.
@@ -1510,15 +1543,10 @@ async def _save_ocr_data(query, context, source: str, force_dup: bool = False):
         context.user_data.clear()
         return ConversationHandler.END
 
-    # Ask about the NOTE first: the row is written by the code below, so the
-    # answer has to exist before we get there. `force_dup` rides along so the
-    # answer path resumes with the same flags instead of re-asking the question.
-    if not _note_answered(context):
-        if force_dup:
-            context.user_data["force_dup"] = True
-        context.user_data["note_source"] = source
-        return await _offer_note(context, query.message.chat_id)
-
+    # NOTE (column G) is no longer a mandatory confirmation step: it is offered
+    # as one more choice in the field menu (see :func:`_show_field_picker`), so
+    # an operator with nothing to say just presses "Lưu". `kv[NOTE_KEY]` is left
+    # exactly as loaded, and `extract_row_data` writes it as-is.
     await query.edit_message_text(
         "💾 *Đang lưu dữ liệu vào Google Sheets...*",
         parse_mode="Markdown",
@@ -1540,8 +1568,14 @@ async def _save_ocr_data(query, context, source: str, force_dup: bool = False):
         context.user_data["sheets_saved"] = True
         logging.info("Machine saved successfully")
 
-        user_id = query.from_user.id
-        current_pos = context.user_data.get("current_position") or get_user_location(user_id)
+        # A NOTE typed as plain text is replayed through a shim that carries
+        # from_user; read it defensively so a save that already succeeded is
+        # never reported as a failure just because the caller shape differed.
+        from_user = getattr(query, "from_user", None)
+        user_id = getattr(from_user, "id", 0)
+        current_pos = context.user_data.get("current_position") or (
+            get_user_location(user_id) if user_id else None
+        )
         reply_markup = get_position_adjustment_keyboard(current_pos) if current_pos else None
 
         if force_dup:
@@ -1594,11 +1628,12 @@ async def handle_note_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
     if data == CB_NOTE_CLEAR:
         context.user_data.setdefault("kv", {})[NOTE_KEY] = ""
+        _mark_edited(context, NOTE_KEY)
         await query.edit_message_text(
             "🗑️ Đã xóa ghi chú — cột <b>NOTE</b> sẽ để trống.",
             parse_mode="HTML",
         )
-        return await _resume_save_after_note(context, query)
+        return await _after_note_answered(context, query)
 
     if data == CB_NOTE_SKIP:
         context.user_data.setdefault("kv", {})[NOTE_KEY] = ""
@@ -1606,16 +1641,41 @@ async def handle_note_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             "⏭️ Không ghi chú — cột <b>NOTE</b> để trống.",
             parse_mode="HTML",
         )
-        return await _resume_save_after_note(context, query)
+        return await _after_note_answered(context, query)
 
     # Unknown/expired button: fall through to the save so the operator is never
     # stuck on a dead keyboard.
+    return await _after_note_answered(context, query)
+
+
+async def _after_note_answered(context, query):
+    """Return to the menu when NOTE was opened from it, else resume the save.
+
+    Without this split, clearing a note from the *menu* would save the whole
+    record — the menu exists precisely so the operator can keep editing.
+    """
+    if context.user_data.get("picker_index") is not None:
+        return await _back_to_picker(context, query.message.chat_id)
     return await _resume_save_after_note(context, query)
 
 
-async def handle_note_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Store the typed note (``-`` = leave empty) and carry on to the save."""
-    raw = (update.message.text or "").strip()
+async def _store_note_and_return(
+    update,
+    context: ContextTypes.DEFAULT_TYPE,
+    raw: str,
+    *,
+    return_to_picker: bool,
+):
+    """Store a typed NOTE and decide what happens next.
+
+    ``return_to_picker=False`` is the save path: the conversational save was
+    paused for the note, so it resumes and writes the row.
+    ``return_to_picker=True`` is the menu path: the operator picked NOTE from
+    the field menu, so we go back there instead of saving a row they may still
+    be editing.
+
+    ``-`` always means "leave the cell blank".
+    """
     kv = context.user_data.setdefault("kv", {})
 
     if raw == "-":
@@ -1627,8 +1687,21 @@ async def handle_note_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         note = f"✔️ Đã ghi chú: <code>{html.escape(value)}</code>"
 
     context.user_data["kv"] = kv
+    _mark_edited(context, NOTE_KEY)
     await update.message.reply_text(note, parse_mode="HTML")
+
+    if return_to_picker:
+        return await _back_to_picker(context, update.message.chat_id, note)
+
     return await _resume_save_after_note(context, update, message=update.message)
+
+
+async def handle_note_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Store the typed note (``-`` = leave empty) and carry on to the save."""
+    raw = (update.message.text or "").strip()
+    return await _store_note_and_return(
+        update, context, raw, return_to_picker=False
+    )
 
 
 async def _resume_save_after_note(context, query_or_update, message=None):
@@ -1637,12 +1710,22 @@ async def _resume_save_after_note(context, query_or_update, message=None):
     force_dup = bool(context.user_data.pop("force_dup", False))
 
     # A typed note arrives as a new message and has no callback query, so the
-    # helpers below get a shim exposing the same ``.message`` / ``.edit_message_text``
-    # shape instead of a duplicated code path.
+    # helpers below get a shim exposing the same ``.message`` / ``.from_user`` /
+    # ``.edit_message_text`` shape instead of a duplicated code path.
     target = message if message is not None else query_or_update.message
     context.user_data[_NOTE_ASKED] = True
 
-    proxy_query = _MessageShim(target)
+    # Carry the operator through: `_save_ocr_data` needs `from_user.id`, and a
+    # text update exposes it as `.effective_user` while a callback query exposes
+    # it as `.from_user`.
+    from_user = (
+        getattr(query_or_update, "from_user", None)
+        or getattr(query_or_update, "effective_user", None)
+        or getattr(target, "from_user", None)
+    )
+
+    proxy_query = _MessageShim(target, from_user=from_user)
+
 
     # If the operator already chose "vẫn lưu" on the duplicate warning, going
     # through the duplicate check again would warn them a second time about the
@@ -1663,18 +1746,35 @@ class _MessageShim:
     """Minimal stand-in for a callback query holding only ``.message``.
 
     The validation/save helpers expect a ``CallbackQuery`` so they can call
-    ``query.edit_message_text`` and read ``query.message.chat_id``. A note typed
+    ``query.edit_message_text``, read ``query.message.chat_id`` **and**
+    ``query.from_user.id`` (used for per-user location defaults). A note typed
     as plain text has no callback query, so this adapts the message without
     duplicating those helpers.
     """
 
-    def __init__(self, message):
+    def __init__(self, message, from_user=None):
         self.message = message
+        # ``_save_ocr_data`` reads ``query.from_user.id`` to look up the
+        # operator's default position. Borrow it from the chat when no explicit
+        # user was passed, and fall back to a stub so a missing user can never
+        # turn a successful save into an AttributeError.
+        self.from_user = from_user or getattr(message, "from_user", None) or _AnonymousUser()
 
     async def edit_message_text(self, *args, **kwargs):
         # The save flow only needs the *chat*; sending a fresh message keeps
         # behaviour identical from the operator's point of view.
         return await self.message.reply_text(*args, **kwargs)
+
+
+class _AnonymousUser:
+    """Placeholder for ``from_user`` when the origin is not a real user.
+
+    Only ``.id`` is ever read (to look up a saved default position). ``0`` means
+    "no user", so the lookup returns nothing instead of raising.
+    """
+
+    id = 0
+
 
 
 async def _do_mmtb_validation_check(query, context, source: str) -> Optional[int]:
@@ -1919,6 +2019,25 @@ def _field_slot(key: str) -> int:
     return _picker.field_slot(FIELDS, key)
 
 
+#: Fields the **menu** offers. NOTE is appended because the operator may want to
+#: write or clear it there, but it is absent from :data:`FIELDS` so the
+#: sequential OCR review never stops to ask for one.
+PICKER_FIELDS = FIELDS + [(NOTE_LABEL, NOTE_KEY)]
+
+
+def _picker_slot_key(idx: int) -> Optional[str]:
+    """``kv`` key behind a ``pick:<idx>`` slot, or ``None`` when out of range."""
+    if not isinstance(idx, int) or not 0 <= idx < len(PICKER_FIELDS):
+        return None
+    return PICKER_FIELDS[idx][1]
+
+
+def _picker_slot_label(idx: int) -> str:
+    if not isinstance(idx, int) or not 0 <= idx < len(PICKER_FIELDS):
+        return ""
+    return PICKER_FIELDS[idx][0]
+
+
 def _short_value(value: str, limit: int = 22) -> str:
     """Trim a value for a button label (Telegram caps labels at 64 bytes)."""
     return _picker.short_value(value, limit)
@@ -1937,6 +2056,24 @@ def _picker_shortcut_row():
 def _picker_markup(kv: dict) -> InlineKeyboardMarkup:
     """One button per field (showing its current value), then Done / Restart."""
     rows = _picker.picker_rows(FIELDS, kv, lambda key: _get_kv(kv, key))
+
+    # NOTE (column G) is offered as one more row so the operator can add or
+    # clear it on demand instead of being interrupted by a prompt on every save.
+    # The value comes from `kv` directly: `_get_kv` renders an empty value as
+    # "—", which would look like a note already exists.
+    note_value = (kv.get(NOTE_KEY) or "").strip()
+    rows.insert(
+        len(FIELDS),
+        [
+            (
+                _picker.truncate_label(
+                    f"{NOTE_LABEL}: {_short_value(note_value)}"
+                ),
+                f"{_picker.CB_PICK_PREFIX}{len(FIELDS)}",
+            )
+        ],
+    )
+
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton(label, callback_data=data) for label, data in row]
@@ -1980,7 +2117,15 @@ async def _prompt_field(
     Unlike :func:`_ask_next_field` this does not advance a cursor: once the
     value is answered the flow returns to the field menu.
     """
-    label, key = FIELDS[idx]
+    if not isinstance(idx, int) or not 0 <= idx < len(PICKER_FIELDS):
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="⚠️ Không xác định được trường cần sửa. Dùng /f để mở lại.",
+        )
+        return EDIT_FIELD
+
+    # Read the label/key from the menu's own list: NOTE only exists there.
+    label, key = PICKER_FIELDS[idx]
     current = html.escape(_get_kv(context.user_data.get("kv", {}), key))
     # The menu is the source of truth for which field is being answered.
     # `field_index` is the sequential cursor and is stale when the operator
@@ -1988,6 +2133,30 @@ async def _prompt_field(
     # whatever field the cursor happened to point at.
     context.user_data["picker_index"] = idx
     context.user_data["field_index"] = idx
+
+    # NOTE is free text with its own state, so it is asked through the NOTE
+    # prompt (which knows how to clear it) instead of the generic field prompt.
+    if _picker_slot_key(idx) == NOTE_KEY:
+        current_note = (context.user_data.get("kv", {}).get(NOTE_KEY) or "").strip()
+        keyboard = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("📝 Nhập / sửa ghi chú", callback_data=CB_NOTE_WRITE)],
+                [InlineKeyboardButton("🗑️ Xóa ghi chú", callback_data=CB_NOTE_CLEAR)],
+                [InlineKeyboardButton("↩️ Quay lại danh sách", callback_data=CB_PICK_DONE)],
+            ]
+        )
+        text = (
+            f"{NOTE_LABEL}\n\n"
+            f"Hiện tại: <code>{html.escape(current_note) if current_note else '(trống)'}</code>\n\n"
+            "Ghi chú là <b>tùy chọn</b> — bỏ trống thì cột NOTE để nguyên."
+        )
+        if edit_message is not None:
+            await edit_message(text=text, reply_markup=keyboard, parse_mode="HTML")
+        else:
+            await context.bot.send_message(
+                chat_id=chat_id, text=text, reply_markup=keyboard, parse_mode="HTML"
+            )
+        return EDIT_PICK
 
     text = f"📝 <b>{label}</b>\n\nHiện tại: <code>{current}</code>\n\nNhập giá trị mới:"
 
@@ -2042,7 +2211,7 @@ async def handle_pick_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             context, query.message.chat_id, edit_message=query.edit_message_text
         )
 
-    if kind != "field" or not 0 <= idx < len(FIELDS):
+    if kind != "field" or not 0 <= idx < len(PICKER_FIELDS):
         # Stale button (field list changed) — show the menu again rather than crash.
         logging.info(f"[PICKER] Ignoring unknown callback data: {data!r}")
         return await _show_field_picker(
@@ -2073,6 +2242,14 @@ async def handle_field_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if idx is None:
         idx = context.user_data.get("field_index", 0)
     kv         = context.user_data.setdefault("kv", {})
+
+    # The menu offers NOTE as one extra slot. Typing text for it must behave
+    # like the NOTE prompt (normalise + cap + mark edited) rather than going
+    # through the generic field path, which knows nothing about column G.
+    if _picker_slot_key(idx) == NOTE_KEY:
+        return await _store_note_and_return(
+            update, context, raw_input, return_to_picker=True
+        )
 
     if not isinstance(idx, int) or not 0 <= idx < len(FIELDS):
         await update.message.reply_text(
@@ -2114,6 +2291,9 @@ async def handle_field_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
     else:
         kv[key] = user_input
         context.user_data["kv"] = kv
+        # Remember this column as edited so the sheet update writes it — and
+        # only it.
+        _mark_edited(context, key)
         note = f"✔️ Đã cập nhật <b>{label}</b>: <code>{html.escape(user_input)}</code>"
 
     # Started from the field menu → go back to it instead of marching forward.
@@ -2170,6 +2350,7 @@ async def handle_status_callback(update: Update, context: ContextTypes.DEFAULT_T
         # Write to the key of the field that was actually asked.
         kv[key] = chosen_status
         context.user_data["kv"] = kv
+        _mark_edited(context, key)
         note = f"✔️ Đã cập nhật <b>{label}</b>: <code>{html.escape(chosen_status)}</code>"
         await query.edit_message_text(text=note, parse_mode="HTML")
 
@@ -2430,8 +2611,14 @@ async def handle_manual_save_confirmation(update: Update, context: ContextTypes.
         context.user_data["sheets_saved"] = True
         logging.info("Machine saved successfully")
 
-        user_id = query.from_user.id
-        current_pos = context.user_data.get("current_position") or get_user_location(user_id)
+        # A NOTE typed as plain text is replayed through a shim that carries
+        # from_user; read it defensively so a save that already succeeded is
+        # never reported as a failure just because the caller shape differed.
+        from_user = getattr(query, "from_user", None)
+        user_id = getattr(from_user, "id", 0)
+        current_pos = context.user_data.get("current_position") or (
+            get_user_location(user_id) if user_id else None
+        )
         reply_markup = get_position_adjustment_keyboard(current_pos) if current_pos else None
 
         await context.bot.send_message(
@@ -2628,10 +2815,16 @@ async def handle_find_save_confirmation(update: Update, context: ContextTypes.DE
 
     try:
         # Only the 6 bot-owned columns are written, so operator data living in
-        # NOTE (G) and QRCODE (H) survives the edit.
+        # NOTE (G) and QRCODE (H) survives the edit. Within those 6, only the
+        # columns the operator actually edited are sent: writing the whole
+        # A..F block re-derived every value from `kv`, which is how fixing
+        # Vị trí also rewrote TÊN MMTB.
         row_data = extract_row_data_for_update(kv)
+        changed_keys = _edited_key_list(context)
 
-        success = await sheet_service.update_row_in_sheet(row_index, row_data, "FIND_UPDATE")
+        success = await sheet_service.update_row_in_sheet(
+            row_index, row_data, "FIND_UPDATE", changed_keys=changed_keys
+        )
 
         if success:
             context.user_data["sheets_saved"] = True
