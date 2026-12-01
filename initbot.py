@@ -108,6 +108,10 @@ except ValueError:
 SELECT_ENGINE, SELECT_STATUS, CONFIRM_RESULT, EDIT_FIELD, CONFIRM_SAVE, FIND_ASK_EDIT, MMTB_WARN, DUP_WARN = range(8)
 #: Menu listing every editable field, so one tap jumps straight to it.
 EDIT_PICK = 12
+#: Waiting for the operator to type the free-text NOTE. Kept apart from
+#: EDIT_FIELD because that state routes through the FIELDS array, and NOTE is
+#: not one of the six OCR fields.
+ENTER_NOTE = 13
 
 # ─────────────────────────────────────────────
 # Bot State Machine
@@ -213,6 +217,10 @@ CB_MMTB_EDIT       = "mmtb_warn:edit"
 # Duplication validation flow
 CB_DUP_FORCE_SAVE  = "dup_warn:force_save"
 CB_DUP_CANCEL      = "dup_warn:cancel"
+# NOTE opt-in step: write a note, or save with column G left empty.
+CB_NOTE_WRITE      = "note:write"
+CB_NOTE_SKIP       = "note:skip"
+CB_NOTE_CLEAR      = "note:clear"
 
 # Fields to loop through during correction: (display label, key_value dict key)
 FIELDS = [
@@ -223,6 +231,16 @@ FIELDS = [
     ("📍 Vị trí",       "Vị trí"),
     ("⚡ Trạng thái",    "status"),
 ]
+
+#: NOTE is deliberately **not** in :data:`FIELDS`. Those six fields are the OCR
+#: card the operator confirms; NOTE is free text that belongs to the human, not
+#: to the photo, and `extract_row_data` writes column G empty unless a value is
+#: present. It gets its own opt-in step (:func:`_offer_note`) so an operator who
+#: has nothing to say is never forced through another prompt.
+NOTE_KEY = "note"
+NOTE_LABEL = "📝 Ghi chú"
+#: Hard cap, matching the sheet cell's practical limit for a one-line note.
+NOTE_MAX_LEN = 500
 
 #: Every equipment status the operator can pick: (button label, callback, value).
 #: Single source of truth — the sequential prompt, the field menu and the
@@ -451,6 +469,12 @@ def _format_result(kv: dict, markdown_text: str, engine_name: str, processing_ti
     msg += f"⏱ Thời gian xử lý: `{processing_time}s`\n\n"
     for label, key in FIELDS:
         msg += f"{label}: *{_get_kv(kv, key)}*\n"
+    # NOTE (column G) is operator free text, not OCR output, so it is shown only
+    # when one was actually written — an empty note would print "—" and look
+    # like a failed extraction.
+    note = (kv.get(NOTE_KEY) or "").strip()
+    if note:
+        msg += f"{NOTE_LABEL}: *{note}*\n"
     # if markdown_text:
     #     snippet = markdown_text[:600]
     #     if len(markdown_text) > 600:
@@ -1271,11 +1295,16 @@ async def _send_equipment_qr(
     kv: dict,
     bot_username: str = "",
 ) -> bool:
-    """Send the printable label (with QR) for one record.
+    """Send the printable label (with QR) for one record, and store it in the sheet.
 
     Best-effort: never raises into the save flow. Falls back to the plain QR
     photo when the label cannot be rendered, so the operator always gets a code
     to stick on the machine.
+
+    The same PNG is also uploaded to Drive and linked into the record's row, so
+    the sheet shows the card itself instead of only the machine data. That step
+    is independent: a Drive/Sheets failure is logged and the Telegram delivery
+    still counts as success.
     """
     try:
         if not bot_username:
@@ -1291,6 +1320,10 @@ async def _send_equipment_qr(
                 caption=caption,
                 parse_mode="HTML",
             )
+            # The buffer was just consumed by Telegram; get the bytes from the
+            # image instead of re-rendering, so the sheet shows exactly what the
+            # operator was sent.
+            await _embed_label_in_sheet(kv, _label_png_bytes(buffer))
             return True
 
         # Label disabled/unavailable — fall back to the plain QR image.
@@ -1308,6 +1341,52 @@ async def _send_equipment_qr(
     except Exception as exc:
         logging.warning(f"[LABEL] Could not send equipment label: {exc}")
         return False
+
+
+def _label_png_bytes(buffer) -> bytes:
+    """Read PNG bytes from a BytesIO without disturbing its current position."""
+    try:
+        return buffer.getvalue()
+    except Exception:
+        return b""
+
+
+async def _embed_label_in_sheet(kv: dict, png_bytes: bytes) -> None:
+    """Store the label image inside the record's own row.
+
+    The service is an ordinary sync function, so it runs in a worker thread to
+    keep the event loop responsive (the Apps Script round-trip can take a
+    second or two).
+
+    Best-effort by contract: the row is already saved at this point, so nothing
+    here may raise. ``LABEL_EMBED_IN_SHEET=false`` turns the feature off without
+    touching any other behaviour.
+    """
+    if not png_bytes:
+        return
+
+    from bot.services import sheet_image_service
+
+    if not sheet_image_service.EMBED_ENABLED:
+        return
+
+    code = _get_kv(kv, "Mã MMTB")
+    if not code:
+        return
+
+    try:
+        found = await sheet_service.lookup_row_by_mmtb(code)
+        row_number = (found or {}).get("row_index")
+        if not row_number:
+            logging.warning(f"[EMBED] Row for '{code}' not found; image not embedded.")
+            return
+
+        status = await asyncio.to_thread(
+            sheet_image_service.embed_label_image, png_bytes, row_number, code
+        )
+        logging.info(f"[EMBED] '{code}' row {row_number}: {status}")
+    except Exception as exc:
+        logging.warning(f"[EMBED] Could not embed label for '{code}': {exc}")
 
 
 async def _send_batch_qr(
@@ -1343,6 +1422,85 @@ async def _send_batch_qr(
 # ─────────────────────────────────────────────
 # OCR validation & Save helpers
 # ─────────────────────────────────────────────
+
+#: Set once the operator has answered the NOTE question for the current record.
+#: Without it the save would ask again after a duplicate warning round-trip.
+_NOTE_ASKED = "note_asked"
+
+
+async def _offer_note(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> int:
+    """Ask whether this record needs a NOTE, then wait.
+
+    NOTE (column G) is optional by design: the operator ticks it only when the
+    machine needs a remark. Skipping writes an **empty string**, not a placeholder,
+    so the sheet stays clean and ``extract_row_data`` inserts nothing.
+
+    Returns :data:`ENTER_NOTE` — the caller must not continue the save until the
+    operator answers, otherwise the record would be written before the note.
+    """
+    context.user_data[_NOTE_ASKED] = True
+
+    kv = context.user_data.get("kv", {})
+    code = _get_kv(kv, "Mã MMTB") or "chưa có mã"
+    # Read the note directly: `_get_kv` renders an empty value as "—", which
+    # would make the prompt look like a note already exists.
+    existing = (kv.get(NOTE_KEY) or "").strip()
+
+    keyboard: List[List[InlineKeyboardButton]] = [
+        [InlineKeyboardButton("📝 Ghi chú", callback_data=CB_NOTE_WRITE)],
+        [InlineKeyboardButton("⏭️ Không ghi chú, lưu luôn", callback_data=CB_NOTE_SKIP)],
+    ]
+    if existing:
+        # Only offer "clear" when there is something to clear.
+        keyboard.insert(
+            1,
+            [InlineKeyboardButton("🗑️ Xóa ghi chú cũ", callback_data=CB_NOTE_CLEAR)],
+        )
+
+    text = (
+        f"📝 <b>Ghi chú cho thiết bị</b> <code>{html.escape(code)}</code>\n\n"
+        f"Hiện tại: <code>{html.escape(existing) if existing else '(trống)'}</code>\n\n"
+        "Ghi chú là <b>tùy chọn</b> — bỏ qua thì cột <b>NOTE</b> để trống."
+    )
+
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=text,
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode="HTML",
+    )
+    return ENTER_NOTE
+
+
+def _note_answered(context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """True when this record's NOTE question has already been answered."""
+    return bool(context.user_data.get(_NOTE_ASKED))
+
+
+def _normalise_note(raw: str) -> str:
+    """Collapse a typed note onto one line and cap its length.
+
+    Sheets cells hold newlines fine, but a note is a short remark on a label
+    row; collapsing keeps the sheet readable and stops a pasted paragraph from
+    destroying the row height.
+    """
+    note = " ".join((raw or "").split())
+    return note[:NOTE_MAX_LEN]
+
+
+def _format_result_with_note(base_text: str, kv: dict) -> str:
+    """Append the note to a confirmation card, when one was written.
+
+    Reads ``kv`` directly instead of going through :func:`_get_kv`, which turns
+    an empty value into ``—``. Printing "Ghi chú: —" would suggest a note
+    exists, which is exactly the confusion the empty-string skip avoids.
+    """
+    note = (kv.get(NOTE_KEY) or "").strip()
+    if not note:
+        return base_text
+    return f"{base_text}\n\n📝 <b>Ghi chú:</b> {html.escape(note)}"
+
+
 async def _save_ocr_data(query, context, source: str, force_dup: bool = False):
     # Guard: prevent double-save if handler is somehow re-entered
     if context.user_data.get("sheets_saved"):
@@ -1351,6 +1509,15 @@ async def _save_ocr_data(query, context, source: str, force_dup: bool = False):
         )
         context.user_data.clear()
         return ConversationHandler.END
+
+    # Ask about the NOTE first: the row is written by the code below, so the
+    # answer has to exist before we get there. `force_dup` rides along so the
+    # answer path resumes with the same flags instead of re-asking the question.
+    if not _note_answered(context):
+        if force_dup:
+            context.user_data["force_dup"] = True
+        context.user_data["note_source"] = source
+        return await _offer_note(context, query.message.chat_id)
 
     await query.edit_message_text(
         "💾 *Đang lưu dữ liệu vào Google Sheets...*",
@@ -1400,6 +1567,114 @@ async def _save_ocr_data(query, context, source: str, force_dup: bool = False):
     context.user_data.clear()
     return ConversationHandler.END
 
+
+# ─────────────────────────────────────────────
+# NOTE step handlers (callback + typed text)
+# ─────────────────────────────────────────────
+async def handle_note_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Answer the NOTE question: write one, clear the old one, or skip.
+
+    The note is stored under :data:`NOTE_KEY`; ``extract_row_data`` puts that
+    straight into column G. Skipping stores an empty string so the cell is
+    genuinely blank rather than holding a placeholder that looks like data.
+    """
+    query = update.callback_query
+    await query.answer()
+
+    data = query.data or ""
+
+    if data == CB_NOTE_WRITE:
+        await query.edit_message_text(
+            "📝 <b>Nhập nội dung ghi chú</b>\n\n"
+            "Gửi tin nhắn chứa ghi chú cho thiết bị này.\n"
+            "Gửi <code>-</code> để để trống.",
+            parse_mode="HTML",
+        )
+        return ENTER_NOTE
+
+    if data == CB_NOTE_CLEAR:
+        context.user_data.setdefault("kv", {})[NOTE_KEY] = ""
+        await query.edit_message_text(
+            "🗑️ Đã xóa ghi chú — cột <b>NOTE</b> sẽ để trống.",
+            parse_mode="HTML",
+        )
+        return await _resume_save_after_note(context, query)
+
+    if data == CB_NOTE_SKIP:
+        context.user_data.setdefault("kv", {})[NOTE_KEY] = ""
+        await query.edit_message_text(
+            "⏭️ Không ghi chú — cột <b>NOTE</b> để trống.",
+            parse_mode="HTML",
+        )
+        return await _resume_save_after_note(context, query)
+
+    # Unknown/expired button: fall through to the save so the operator is never
+    # stuck on a dead keyboard.
+    return await _resume_save_after_note(context, query)
+
+
+async def handle_note_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Store the typed note (``-`` = leave empty) and carry on to the save."""
+    raw = (update.message.text or "").strip()
+    kv = context.user_data.setdefault("kv", {})
+
+    if raw == "-":
+        kv[NOTE_KEY] = ""
+        note = "↩️ Để trống ghi chú."
+    else:
+        value = _normalise_note(raw)
+        kv[NOTE_KEY] = value
+        note = f"✔️ Đã ghi chú: <code>{html.escape(value)}</code>"
+
+    context.user_data["kv"] = kv
+    await update.message.reply_text(note, parse_mode="HTML")
+    return await _resume_save_after_note(context, update, message=update.message)
+
+
+async def _resume_save_after_note(context, query_or_update, message=None):
+    """Continue the save that was paused to ask about the NOTE."""
+    source = context.user_data.get("note_source") or "TELEGRAM_CORRECTED_CONFIRM"
+    force_dup = bool(context.user_data.pop("force_dup", False))
+
+    # A typed note arrives as a new message and has no callback query, so the
+    # helpers below get a shim exposing the same ``.message`` / ``.edit_message_text``
+    # shape instead of a duplicated code path.
+    target = message if message is not None else query_or_update.message
+    context.user_data[_NOTE_ASKED] = True
+
+    proxy_query = _MessageShim(target)
+
+    # If the operator already chose "vẫn lưu" on the duplicate warning, going
+    # through the duplicate check again would warn them a second time about the
+    # same row. Resume the write directly instead.
+    if force_dup:
+        return await _save_ocr_data(proxy_query, context, source, force_dup=True)
+
+    # Re-run the pre-save checks with the note already in `kv`, so the operator
+    # can still cancel at the duplicate warning before anything is written.
+    warn_state = await _do_mmtb_validation_check(proxy_query, context, source)
+    if warn_state is not None:
+        return warn_state
+
+    return await _run_duplication_check_and_save(proxy_query, context, source)
+
+
+class _MessageShim:
+    """Minimal stand-in for a callback query holding only ``.message``.
+
+    The validation/save helpers expect a ``CallbackQuery`` so they can call
+    ``query.edit_message_text`` and read ``query.message.chat_id``. A note typed
+    as plain text has no callback query, so this adapts the message without
+    duplicating those helpers.
+    """
+
+    def __init__(self, message):
+        self.message = message
+
+    async def edit_message_text(self, *args, **kwargs):
+        # The save flow only needs the *chat*; sending a fresh message keeps
+        # behaviour identical from the operator's point of view.
+        return await self.message.reply_text(*args, **kwargs)
 
 
 async def _do_mmtb_validation_check(query, context, source: str) -> Optional[int]:
@@ -1471,9 +1746,12 @@ async def handle_mmtb_warn_callback(update: Update, context: ContextTypes.DEFAUL
         return await _ask_next_field(context, query.message.chat_id)
 
 
-async def _run_duplication_check_and_save(query, context, source: str):
+async def _run_duplication_check_and_save(query, context, source: str, force_dup: bool = False):
     kv = context.user_data.get("kv", {})
     machine_code = _get_kv(kv, "Mã MMTB").strip()
+
+    # Remember which flow is saving: the NOTE step resumes through this source.
+    context.user_data["note_source"] = source
 
     logging.info(f"User requested save for machine code: {machine_code}")
 
@@ -1487,7 +1765,7 @@ async def _run_duplication_check_and_save(query, context, source: str):
         is_duplicate = await duplicate_service.check_duplication_code(machine_code)
         if not is_duplicate:
             logging.info("Duplicate not found")
-            return await _save_ocr_data(query, context, source)
+            return await _save_ocr_data(query, context, source, force_dup=force_dup)
         else:
             logging.info("Duplicate found")
             warning_text = (
@@ -3065,6 +3343,14 @@ conv_handler = ConversationHandler(
             CallbackQueryHandler(handle_save_confirmation,        pattern="^save:"),
             CallbackQueryHandler(handle_find_save_confirmation,   pattern="^find_save:"),
             CallbackQueryHandler(handle_manual_save_confirmation, pattern="^manual_save:"),
+            # The NOTE step pauses the save mid-way, so its buttons arrive while
+            # the conversation still sits in CONFIRM_SAVE.
+            CallbackQueryHandler(handle_note_callback, pattern="^note:"),
+        ],
+        # Waiting for the operator to answer the NOTE question.
+        ENTER_NOTE: [
+            MessageHandler(filters.TEXT & ~filters.COMMAND, handle_note_input),
+            CallbackQueryHandler(handle_note_callback, pattern="^note:"),
         ],
         # ── /f find-and-edit states ───────────────────────────────────────
         FIND_ASK_EDIT: [

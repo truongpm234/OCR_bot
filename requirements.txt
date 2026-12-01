@@ -7,6 +7,11 @@ python-multipart>=0.0.6
 gspread>=5.12.0
 google-auth>=2.22.0
 google-genai>=0.1.0
+# Google Drive + Sheets REST clients, used to upload the generated label PNG and
+# link it into the row via =IMAGE(). Imported lazily inside
+# bot/services/sheet_image_service.py, so a missing package only disables the
+# embedded thumbnail — it never stops the bot from starting or saving rows.
+google-api-python-client>=2.100.0
 tenacity>=8.0.0
 pillow>=10.0.0
 oauth2client

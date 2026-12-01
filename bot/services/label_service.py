@@ -10,18 +10,18 @@ payload text embedded in the code.
 Layout (black on white — printed on any mono laser printer)
 -----------------------------------------------------------
     +--------------------------------------+
-    | THẺ THIẾT BỊ                         |
+    | [LOGO] THẺ THIẾT BỊ                  |
     | TÊN MMTB   Nguyên hàn máy hàn ...    |
-    | MÃ MMTB    B22402382                 |
-    | MODEL      1500TA3 (AH) 4 ASAW1250   |
-    | XƯỞNG AH2        VỊ TRÍ  B11-12      |
-    | TRẠNG THÁI Đang hoạt động            |
-    | KIỂM TRA   01/12/2026                |
-    |            +----------+              |
-    |            |   QR     |  Quét là ra  |
-    |            |  3 x 3cm |  7 thông tin |
-    |            +----------+              |
+    | MÃ MMTB    B22402382                 |   +----------+
+    | MODEL      1500TA3 (AH) 4 ASAW1250   |   |          |
+    | XƯỞNG AH2        VỊ TRÍ  B11-12      |   |   QR     |
+    | TRẠNG THÁI Đang hoạt động            |   |  3 x 3cm |
+    | KIỂM TRA   01/12/2026                |   +----------+
     +--------------------------------------+
+
+The logo is optional: drop a PNG at ``assets/logo/logo.png`` (or point
+``LABEL_LOGO_PATH`` at it). Without the file the label renders exactly as
+before, because a save must never fail over decoration.
 
 Physical size
 -------------
@@ -79,6 +79,18 @@ QR_ERROR_LEVEL = "Q"
 _FONT_DIR = Path(__file__).resolve().parents[2] / "assets" / "fonts"
 _DEFAULT_FONT = _FONT_DIR / "OpenSans-Regular.ttf"
 _DEFAULT_FONT_BOLD = _FONT_DIR / "OpenSans-Bold.ttf"
+
+#: Optional company logo drawn in the label's top-left corner. Drop a PNG (a
+#: transparent background works best) at this path, or point
+#: ``LABEL_LOGO_PATH`` somewhere else. A missing file is *not* an error: the
+#: label is rendered without a logo, because a save must never fail over
+#: decoration.
+_LOGO_DIR = Path(__file__).resolve().parents[2] / "assets" / "logo"
+_DEFAULT_LOGO = _LOGO_DIR / "logo.png"
+
+#: Logo height as a fraction of the QR box height. Deliberately small: the logo
+#: identifies the card, it must not compete with the machine data.
+LOGO_HEIGHT_RATIO = float(os.getenv("LABEL_LOGO_HEIGHT_RATIO", "0.16"))
 
 #: Fields drawn on the label, in order: (sheet column name, display label).
 LABEL_FIELDS: Tuple[Tuple[str, str], ...] = (
@@ -268,11 +280,16 @@ def build_label_image(
     title_font = load_font(int(px * 0.42), bold=True)
     label_font = load_font(int(px * 0.30), bold=True)
     value_font = load_font(int(px * 0.36))
-    hint_font = load_font(int(px * 0.26))
     code_font = load_font(int(px * 0.44), bold=True)
 
     values = _label_values(kv)
     code_value = _get_field(kv, "Mã MMTB")
+
+    # ── Logo (top-left, small) ─────────────────────────────────────────────
+    logo_h = int(qr_px * LOGO_HEIGHT_RATIO) if qr_px else int(px * 0.5)
+    logo_img = _load_logo(logo_h)
+    logo_w = logo_img.width if logo_img is not None else 0
+    logo_gap = int(px * 0.18) if logo_img is not None else 0
 
     # ── Measure the text block ────────────────────────────────────────────
     scratch = Image.new("RGB", (10, 10), "white")
@@ -297,11 +314,16 @@ def build_label_image(
         text_height += len(wrapped) * (int(px * 0.44) + line_gap)
 
     qr_gap = int(px * 0.45) if qr_px else 0
-    content_width = label_col + text_width + qr_px + qr_gap
 
-    # Height must fit whichever is taller: the text block, or the QR plus its
-    # caption underneath (otherwise the caption or QR is clipped at the edge).
-    qr_band = (int(px * 0.75) + qr_px + int(px * 0.10) + int(px * 0.32)) if qr_px else 0
+    # The title starts to the right of the logo, so the widest thing on the top
+    # line is `logo + gap + title`. If that exceeds the data columns, the canvas
+    # grows rather than letting the logo overlap the header.
+    header_w = logo_w + logo_gap + int(meas.textlength("THẺ THIẾT BỊ", font=title_font))
+    content_width = max(label_col + text_width, header_w) + qr_px + qr_gap
+
+    # Height must fit whichever is taller: the text block, or the QR band.
+    # No caption is drawn under the QR any more, so the band is the QR alone.
+    qr_band = (int(px * 0.75) + qr_px) if qr_px else 0
     content_height = max(text_height, qr_band, int(px * 1.2))
 
     canvas_w = margin * 2 + content_width
@@ -309,9 +331,19 @@ def build_label_image(
     image = Image.new("RGB", (canvas_w, canvas_h), "white")
     draw = ImageDraw.Draw(image)
 
-    # ── Title ─────────────────────────────────────────────────────────────
+    # ── Logo + title ──────────────────────────────────────────────────────
     y = margin
-    draw.text((margin, y), "THẺ THIẾT BỊ", font=title_font, fill="black")
+    if logo_img is not None:
+        # An RGBA logo is its own mask, so a transparent PNG stays transparent.
+        # A plain RGB logo must not be passed as the mask: Pillow raises
+        # "bad transparency mask" because the bands do not match.
+        if logo_img.mode == "RGBA":
+            image.paste(logo_img, (margin, y), logo_img)
+        else:
+            image.paste(logo_img, (margin, y))
+
+    title_x = margin + logo_w + logo_gap
+    draw.text((title_x, y), "THẺ THIẾT BỊ", font=title_font, fill="black")
     y += int(px * 0.58)
 
     draw.line(
@@ -336,15 +368,6 @@ def build_label_image(
         qr_y = margin + int(px * 0.75)
         image.paste(qr_img, (qr_x, qr_y))
 
-        hint = f"Quét là ra 7 thông tin ({QR_PRINT_CM:g}×{QR_PRINT_CM:g}cm)"
-        hint_w = draw.textlength(hint, font=hint_font)
-        draw.text(
-            ((qr_x + qr_px / 2) - hint_w / 2, qr_y + qr_px + int(px * 0.10)),
-            hint,
-            font=hint_font,
-            fill="black",
-        )
-
     # ── Outer border, so cutting it out is easy and looks deliberate ──────
     draw.rectangle(
         [(1, 1), (canvas_w - 2, canvas_h - 2)],
@@ -357,6 +380,51 @@ def build_label_image(
     buffer.seek(0)
     buffer.name = f"the_{code_value or 'thiet_bi'}.png".replace("/", "_")
     return buffer
+
+
+def _load_logo(target_height_px: int):
+    """Load the company logo, scaled to ``target_height_px``, or ``None``.
+
+    Best-effort by design: a missing file, an unreadable file or a Pillow build
+    without the needed decoder all return ``None`` so the label still renders.
+    The aspect ratio is preserved, and an RGBA image is returned as-is so a
+    transparent PNG keeps its transparency when pasted onto the label.
+    """
+    if target_height_px <= 0:
+        return None
+
+    # An explicit LABEL_LOGO_PATH is authoritative: if the operator pointed the
+    # label at a file, silently drawing a *different* logo instead would be
+    # worse than drawing none. Only fall back to the bundled logo when the
+    # variable is unset.
+    explicit = os.getenv("LABEL_LOGO_PATH", "").strip()
+    candidates = [Path(explicit)] if explicit else [_DEFAULT_LOGO]
+
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            from PIL import Image
+
+            logo = Image.open(path)
+            logo.load()
+
+            # Normalise to RGBA so a transparent PNG keeps its transparency and
+            # an opaque JPEG gets an opaque alpha channel; paste() then always
+            # accepts the image as its own mask.
+            if logo.mode != "RGBA":
+                logo = logo.convert("RGBA")
+
+            # Scale to the requested height, preserving aspect ratio.
+            width = max(1, int(logo.width * (target_height_px / logo.height)))
+            logo = logo.resize((width, target_height_px), Image.LANCZOS)
+            logger.info(f"[LABEL] Logo loaded from {path} ({width}x{target_height_px}).")
+            return logo
+        except Exception as exc:  # pragma: no cover - depends on local files
+            logger.warning(f"[LABEL] Could not load logo {path}: {exc}")
+
+    logger.debug("[LABEL] No logo configured; rendering the label without one.")
+    return None
 
 
 def _wrap(draw, text: str, font, max_width: int) -> list:

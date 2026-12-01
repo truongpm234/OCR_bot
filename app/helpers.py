@@ -723,6 +723,59 @@ async def check_gemini_connectivity() -> bool:
 _gspread_client = None
 
 
+def get_google_credentials():
+    """Return the authorised Google service-account credentials, or ``None``.
+
+    Single source of truth for Google auth. Both the Sheets client
+    (:func:`get_gspread_client`) and the Drive/Sheets REST clients (used to
+    embed label images, see :mod:`bot.services.sheet_image_service`) call this,
+    so there is exactly one place that knows how credentials are loaded and
+    which scopes are requested.
+
+    The scopes cover both products: ``/auth/spreadsheets`` for reading and
+    writing cells, ``/auth/drive`` for uploading the label PNG that an
+    ``=IMAGE()`` cell points at.
+
+    Returns ``None`` (never raises) when Sheets is disabled or auth fails, so
+    callers can degrade instead of crashing a save.
+    """
+    if not GOOGLE_SHEETS_ENABLED:
+        return None
+
+    try:
+        scopes = [
+            "https://www.googleapis.com/auth/spreadsheets",
+            "https://www.googleapis.com/auth/drive",
+        ]
+
+        if GOOGLE_SHEETS_CREDENTIALS_JSON:
+            logger.info(
+                "Loading credentials from GOOGLE_SHEETS_CREDENTIALS_JSON environment variable..."
+            )
+            creds_info = json.loads(GOOGLE_SHEETS_CREDENTIALS_JSON)
+            return service_account.Credentials.from_service_account_info(
+                creds_info, scopes=scopes
+            )
+
+        if os.path.exists(GOOGLE_SHEETS_CREDENTIALS_PATH):
+            logger.info(
+                f"Loading credentials from file: {GOOGLE_SHEETS_CREDENTIALS_PATH}..."
+            )
+            return service_account.Credentials.from_service_account_file(
+                GOOGLE_SHEETS_CREDENTIALS_PATH, scopes=scopes
+            )
+
+        logger.error(
+            "No Google Sheets credentials found (neither "
+            "GOOGLE_SHEETS_CREDENTIALS_JSON nor a file at "
+            f"{GOOGLE_SHEETS_CREDENTIALS_PATH})."
+        )
+        return None
+    except Exception as exc:
+        logger.error(f"Failed to build Google credentials: {exc}")
+        return None
+
+
 def get_gspread_client():
     """Lazily initializes and returns the authorized gspread client."""
     global _gspread_client
@@ -731,27 +784,9 @@ def get_gspread_client():
     if _gspread_client is None:
         try:
             logger.info("Initializing Google Sheets client...")
-            scopes = [
-                "https://www.googleapis.com/auth/spreadsheets",
-                "https://www.googleapis.com/auth/drive"
-            ]
-            
-            if GOOGLE_SHEETS_CREDENTIALS_JSON:
-                logger.info("Loading credentials from GOOGLE_SHEETS_CREDENTIALS_JSON environment variable...")
-                creds_info = json.loads(GOOGLE_SHEETS_CREDENTIALS_JSON)
-                creds = service_account.Credentials.from_service_account_info(
-                    creds_info,
-                    scopes=scopes
-                )
-            elif os.path.exists(GOOGLE_SHEETS_CREDENTIALS_PATH):
-                logger.info(f"Loading credentials from file: {GOOGLE_SHEETS_CREDENTIALS_PATH}...")
-                creds = service_account.Credentials.from_service_account_file(
-                    GOOGLE_SHEETS_CREDENTIALS_PATH,
-                    scopes=scopes
-                )
-            else:
-                raise ValueError("No Google Sheets credentials found (neither env variable nor file).")
-                
+            creds = get_google_credentials()
+            if creds is None:
+                return None
             _gspread_client = gspread.authorize(creds)
             logger.info("Google Sheets client authorized successfully.")
         except Exception as exc:

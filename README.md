@@ -50,6 +50,8 @@ This project delivers a dual-service architecture:
 - **Equipment Code Validation**: Validates all asset IDs against the factory code standard (`^B\d{8}$` — capital letter `B` followed by exactly 8 digits). Warnings let users correct mistakes or intentionally force-save non-standard tags.
 - **Sheet Duplicate Prevention**: Queries Google Sheets before persisting any record to prevent duplicate entries, warning the operator if a record with the same `Mã MMTB` already exists.
 - **Printable Equipment Labels (NEW)**: Every successful save returns a **printable label PNG** for that machine — the six data fields plus the inspection date, and a QR code emitted at **exactly 3x3 cm** at 300 DPI (print at 100% scale). Tape it on the machine: **scanning the QR with any phone camera shows all 7 fields immediately** (6 data fields + inspection date). The code is *self-contained plain text*, so it works **offline, with no app, no bot account and no Telegram round-trip**. Re-issue any time with `/the [mã_mmtb]` (alias `/qr`). The QR stays scannable when printed small: error correction level **Q** (~25% recovery) and the full 4-module quiet zone. Vietnamese diacritics are rendered with a bundled Open Sans font (Apache-2.0, see `assets/fonts/`), so the label looks identical on Windows and on the Linux container. Set `LABEL_ENABLED=false` to go back to the plain QR photo. Batch saves still get one combined grid image.
+- **Company logo on the label (NEW)**: the label prints the logo small in the **top-left corner**, beside the `THẺ THIẾT BỊ` header. Drop a PNG at `assets/logo/logo.png` (or point `LABEL_LOGO_PATH` at one); it is scaled to ~16% of the QR height and its aspect ratio is preserved. A missing or unreadable file is **not** an error — the label simply renders without a logo, because a save must never fail over decoration. Tune the size with `LABEL_LOGO_HEIGHT_RATIO` (default `0.16`). See `assets/logo/README.md`.
+- **Label image stored in the sheet (NEW)**: the generated PNG is placed **inside** the record's own row, so the sheet shows a thumbnail of each machine's card next to its data. It goes into the main tab (`Trang tính 1`) and the `QRCODE` column by default. The image is created by a small Apps Script web app (`apps_script/`, one-time 5-minute setup) because a service account **cannot upload to Drive at all** — `storageQuota.limit = "0"`, even for a folder shared with it as Editor. Toggle the whole feature with `LABEL_EMBED_IN_SHEET=false`. Best-effort: a failure is logged and never rolls back a save that already succeeded. See § *Label images in Google Sheets* and [`apps_script/README.md`](apps_script/README.md).
 
 
 ### Extracted Machine Tag Fields
@@ -592,6 +594,89 @@ Beyond `.env` variables, the following project files control application behavio
 
 > **Note:** only `qrcode[pil]` is added to `requirements.txt`. Pillow is already a dependency, and `qrcode` is **lazily imported**, so a host missing the package still starts — it just produces no QR.
 
+### Label and Label-Image Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LABEL_ENABLED` | `true` | Emit the printable label (data + QR). `false` falls back to the plain QR photo. `QR_ENABLED=false` also disables it. |
+| `LABEL_QR_CM` | `3.0` | Printed size of the QR square in centimetres (300 DPI output; print at 100 %). |
+| `LABEL_FONT_PATH` / `LABEL_FONT_BOLD_PATH` | bundled Open Sans | Override the label fonts (must cover Vietnamese diacritics). |
+| `LABEL_LOGO_PATH` | `assets/logo/logo.png` | Logo drawn in the top-left corner. Missing/unreadable file ⇒ no logo, never an error. When set it is **authoritative** (no silent fallback to the bundled file). |
+| `LABEL_LOGO_HEIGHT_RATIO` | `0.16` | Logo height as a fraction of the QR box height. Raise to `0.25` for a bigger logo. |
+| `LABEL_EMBED_IN_SHEET` | `true` | Upload the PNG to Drive and link it into the row with `=IMAGE()`. `false` keeps only the Telegram delivery. |
+| `LABEL_EMBED_COLUMN_INDEX` | `7` | 0-based column for the image (`7` = `H`/`QRCODE`, `8` = `I`/`NGÀY KIỂM TRA`). |
+| `LABEL_EMBED_IMAGE_HEIGHT` | `48` | Rendered image height **in pixels** inside the cell (mode 4, so width follows). |
+| `LABEL_DRIVE_FOLDER` | `MMTB_Labels` | Drive folder that holds the uploaded PNGs (created if missing). |
+| `LABEL_DRIVE_PARENT_FOLDER_ID` | *(empty)* | Folder in your own Drive shared with the service account as **Editor** (Route B only). |
+| `LABEL_DRIVE_SHARED_ID` | *(empty)* | A Google Workspace **Shared Drive** id (Route B only). |
+| `LABEL_APPSCRIPT_URL` | *(empty)* | **Route A.** Web App `/exec` URL from `apps_script/`. When set (with the secret) Drive is never contacted. |
+| `LABEL_APPSCRIPT_SECRET` | *(empty)* | Must equal `SHARED_SECRET` inside the Apps Script. |
+| `LABEL_APPSCRIPT_TIMEOUT` | `25` | Seconds to wait for Apps Script before giving up and logging the reason. |
+
+### Label images in Google Sheets
+
+A Sheets cell cannot hold image bytes directly from the API, so the bot has two
+routes. Configure **one**:
+
+#### Route A — Apps Script (recommended, works with a service account)
+
+A service account has **zero Drive storage quota** (`storageQuota.limit = "0"`),
+so it cannot upload a file anywhere — not even into a folder shared with it as
+Editor (verified: creating a sub-folder succeeds, uploading a file always fails
+with `storageQuotaExceeded`). The only way to store a real image is to let the
+sheet create it: `SpreadsheetApp.newCellImage()` runs as *you*, inside the
+spreadsheet, and needs no quota at all.
+
+Setup is one paste into the sheet, ~5 minutes: see
+**[`apps_script/README.md`](apps_script/README.md)**. In short:
+
+1. Open the sheet → **Extensions → Apps Script**, paste
+   [`apps_script/label_image_endpoint.gs`](apps_script/label_image_endpoint.gs).
+2. Keep the `SHARED_SECRET` already in that file (or set your own everywhere).
+3. **Deploy → New deployment → Web app**, execute as **Me**, access **Anyone**
+   — *not* "Anyone with a Google account", and use the `/exec` URL, never
+   `/dev`. Getting this wrong is the #1 failure: Google answers **HTTP 403 with
+   an HTML page** (not a login page) and the script never runs, so fixing the
+   secret has no effect.
+4. Set `LABEL_APPSCRIPT_URL` (the `/exec` URL) and `LABEL_APPSCRIPT_SECRET` on
+   the bot. The image lands in column H (`IMAGE_COLUMN = 8` in the script); the
+   target tab is `TAB_NAME = 'Trang tính 1'` — the name must match exactly,
+   including the space.
+
+Verify without saving a record, **in a private/incognito window** (a signed-in
+tab always succeeds and hides the problem): the `/exec` URL must answer
+`{"ok":true,...}`. `%TEMP%\probe_endpoint.py` automates that check and prints
+`PUBLIC` or `PRIVATE`.
+
+#### Route B — Drive + `=IMAGE()` (needs real upload rights)
+
+Only usable when the account genuinely can upload: a Workspace **Shared Drive**,
+or an OAuth user instead of a service account. The PNG is uploaded, made
+link-readable, and the row receives
+`=IMAGE("https://drive.google.com/uc?export=view&id=<file>", 4, 48, 48)`.
+
+| Variable | Purpose |
+|---|---|
+| `LABEL_DRIVE_FOLDER` | Folder name for uploads (default `MMTB_Labels`) |
+| `LABEL_DRIVE_PARENT_FOLDER_ID` | Folder owned by a human, shared as Editor |
+| `LABEL_DRIVE_SHARED_ID` | Workspace Shared Drive id (has real quota) |
+
+If Route A is configured it is **exclusive**: Route B is skipped entirely — Drive
+is never contacted, so a broken script reports its own reason instead of being
+masked by a guaranteed `storageQuotaExceeded` 403 from Drive. Status strings
+carry the remedy, e.g.
+`skipped: apps script HTTP 403 — deployment is not public: set 'Who has access' to 'Anyone' and use the /exec URL, not /dev`.
+
+
+#### Common to both routes
+
+`google-api-python-client` and `requests` are in `requirements.txt`; both are
+imported lazily, so a host without them still saves rows and sends labels.
+
+Check the log after a save: `[EMBED] '<mã>' row <n>: ok` means the image was
+stored. Any other value (`skipped: ...`) names the exact reason and never fails
+the save — the row is written before this step runs.
+
 ### `app/config/factory_structure.py`
 Defines the enterprise structural hierarchy of factories and constituent workshops:
 - **An Hạ**: Xưởng AH1, AH2, AH3, AH4, AH6, AH8, AH9
@@ -698,15 +783,42 @@ The repository includes several purpose-built diagnostic tools:
 - **Cause**: `credentials.json` is missing from the root directory and `GOOGLE_SHEETS_CREDENTIALS_JSON` is not set in `.env`.
 - **Fix**: Place your Google Cloud Service Account JSON key at `credentials.json` or paste its raw JSON content into `GOOGLE_SHEETS_CREDENTIALS_JSON` in `.env`. Verify that the sheet is shared with the service account `client_email`.
 
-### 4. `Telegram Bot: Conflict: terminated by other getUpdates request`
+### 4. `Service Accounts do not have storage quota` when embedding the label image
+- **Symptom**: the row saves fine, but the log shows
+  `[EMBED] Could not embed label image for row N: <HttpError 403 ... storageQuotaExceeded>`,
+  and the log line `[EMBED] '<mã>' row N: skipped: ...` follows.
+- **Cause**: a service account has `storageQuota.limit = "0"` and **cannot upload a file anywhere**.
+  This is not a permissions problem — sharing a folder with the account as **Editor** does not help.
+  Verified on the live account (`eqparsing-bot@ocr-mmtb.iam.gserviceaccount.com`): `files.create` for a
+  *folder* succeeds inside the shared folder `MMTB_Labels`, but `files.create` with a file body always
+  returns 403 `storageQuotaExceeded`, with and without `supportsAllDrives`. Only a Workspace
+  **Shared Drive** (or OAuth delegation) can give this account storage.
+- **Fix (recommended)**: switch to **Route A**, the Apps Script endpoint — the sheet creates the image
+  itself with `SpreadsheetApp.newCellImage()` and no Drive quota is involved. Follow
+  [`apps_script/README.md`](apps_script/README.md), then set `LABEL_APPSCRIPT_URL` and
+  `LABEL_APPSCRIPT_SECRET`. Re-save a record; the log must show
+  `[EMBED] Row N now shows the label image (stored by Apps Script).`
+- **Alternative**: add the account to a Workspace **Shared Drive** and set `LABEL_DRIVE_SHARED_ID`.
+- **Nothing is lost while you decide**: the label still arrives in Telegram and the row stays complete;
+  only the in-sheet thumbnail is skipped.
+
+### 5. The label has no logo
+- **Cause**: `assets/logo/logo.png` is missing on the host (a fresh clone, or the file was not
+  committed), or `LABEL_LOGO_PATH` points at something unreadable.
+- A missing logo is **not** an error: the card renders with the header starting at the left margin.
+- **Fix**: place a PNG at `assets/logo/logo.png` or set `LABEL_LOGO_PATH` to its absolute path. The
+  log prints `[LABEL] Logo loaded from <path> (WxH)` on success and
+  `[LABEL] Could not load logo <path>: <reason>` on failure.
+
+### 6. `Telegram Bot: Conflict: terminated by other getUpdates request`
 - **Cause**: Multiple bot instances are running concurrently with the same `TELEGRAM_BOT_TOKEN`.
 - **Fix**: Terminate any background Python processes running `initbot.py` before starting a new instance.
 
-### 5. `OCR Accuracy Low or Machine Name Misidentified`
+### 8. `OCR Accuracy Low or Machine Name Misidentified`
 - **Cause**: The nameplate image contains heavy company logos or skewed orientation.
 - **Fix**: Ensure the operator snaps the photo straight-on without harsh reflective flash. In cases of imperfect recognition, use the bot's interactive "✏️ Sai, sửa lại" prompt or `/f` lookup to adjust values.
 
-### 6. `telegram.error.TimedOut` / `httpx.ConnectTimeout` on startup
+### 9. `telegram.error.TimedOut` / `httpx.ConnectTimeout` on startup
 Symptom — the bot dies immediately with:
 
 ```
@@ -728,7 +840,7 @@ httpcore.ConnectTimeout
 
 The bot now probes `https://api.telegram.org` at startup and prints one actionable line (then exits) instead of a 60-line traceback.
 
-### 7. Bot answers slowly the first time after a period of inactivity (Render free tier)
+### 10. Bot answers slowly the first time after a period of inactivity (Render free tier)
 - **Cause**: Free Render web services are suspended after ~15 minutes without inbound traffic. The Telegram long-polling socket dies with them, so the next photo triggers a cold start (~50 s).
 - **Fix**: keep the instance awake with the Cloudflare Worker cron in §15.6, and/or upgrade the bot service to an always-on plan.
 
