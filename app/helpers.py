@@ -804,6 +804,51 @@ def _cell(row: List[str], index: int) -> str:
     return "" if value is None else str(value).strip()
 
 
+#: A1 range pinning ``values.append`` to the sheet's own 8-column table.
+#:
+#: ``append_rows()`` without ``table_range`` defaults to ``A1``, and the Sheets
+#: API then *searches* that range to guess where the logical table lives. On a
+#: sheet where A..F are sparse (a blank row in the middle, or leftover test rows
+#: deleted) but column H is dense with QR links, that guess anchors on H and the
+#: new row is written from column H instead of A — silently, with HTTP 200.
+#: Naming ``A1:H1`` (header row, every bot column) removes the guesswork.
+APPEND_TABLE_RANGE = f"A1:{_col_letter(SHEET_COLUMN_COUNT - 1)}1"
+
+
+def _verify_append_anchor(response: dict, source: str) -> None:
+    """Raise if Google appended to a table that does not start at column A.
+
+    The response carries ``tableRange`` — the range the API decided to append
+    *after*. A mismatch means the row landed in the wrong columns while the
+    request still succeeded, which is exactly the failure this guards against.
+    """
+    table_range = ""
+    if isinstance(response, dict):
+        table_range = str(response.get("tableRange") or "").strip()
+
+    # Empty tableRange means "no table found": Google then appends at the first
+    # free row of the requested range, which is correct for us.
+    if not table_range:
+        return
+
+    # The API may qualify the range with the sheet name ('Tab'!A1:H4 or Tab!A1:H4).
+    if "!" in table_range:
+        table_range = table_range.rsplit("!", 1)[1].strip()
+
+    # Keep the column letters of the first cell only: 'A1:H4' -> 'A', 'H:H' -> 'H'.
+    first_cell = table_range.split(":", 1)[0]
+    start = "".join(ch for ch in first_cell if ch.isalpha()).upper()
+
+    if start != "A":
+        raise SheetsWriteError(
+            f"Appended to the wrong columns: Google reported table "
+            f"'{table_range}' instead of one starting at column A. The row was "
+            f"written outside A..{_col_letter(SHEET_COLUMN_COUNT - 1)}; check the "
+            f"sheet for a stray block of data to the right of the table."
+        )
+    logger.debug(f"[{source}] append anchored at '{table_range}'.")
+
+
 def build_qr_lookup_url(code: str) -> str:
     """Value written to the ``QRCODE`` column: a Telegram deep link for the asset.
 
@@ -1044,7 +1089,10 @@ def append_results_to_sheet_sync(
                 f"[{source}] Appending {len(rows_to_insert)} row(s) "
                 f"to '{GOOGLE_SHEETS_NAME}'..."
             )
-            worksheet.append_rows(rows_to_insert)
+            response = worksheet.append_rows(
+                rows_to_insert, table_range=APPEND_TABLE_RANGE
+            )
+            _verify_append_anchor(response, source)
             logger.info(
                 f"[{source}] Successfully saved {len(rows_to_insert)} row(s): "
                 f"{[r[MMTB_COL_IDX] for r in rows_to_insert]}"

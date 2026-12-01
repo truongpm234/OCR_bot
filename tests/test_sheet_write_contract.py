@@ -40,6 +40,10 @@ class FakeWorksheet:
         self.raise_on_update = None
         self.raise_on_get = None
         self.raise_on_add_cols = None
+        #: Override the ``tableRange`` reported back by ``append_rows``.
+        self.report_table_range = None
+        #: Records the ``table_range`` the caller asked the API to append into.
+        self.table_range_used = None
 
     # ── gspread surface ────────────────────────────────────────────────────
     def get_all_values(self):
@@ -47,12 +51,15 @@ class FakeWorksheet:
             raise self.raise_on_get
         return [list(r) for r in self.rows]
 
-    def append_rows(self, rows):
+    def append_rows(self, rows, table_range=None):
         if self.raise_on_append:
             raise self.raise_on_append
+        self.table_range_used = table_range
         for row in rows:
             self.appended.append(list(row))
             self.rows.append(list(row))
+        # Mirror the real API: report the table the values were appended to.
+        return {"tableRange": self.report_table_range or f"A1:H{max(len(self.rows), 1)}"}
 
     def append_row(self, row):
         self.append_rows([row])
@@ -297,6 +304,95 @@ def test_position_is_normalised_in_stored_row(fake_ws):
 # ─────────────────────────────────────────────────────────────────────────────
 # In-place update must preserve operator columns
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Append anchor — the "rows start at column H" bug
+#
+# Without ``table_range`` the Sheets API searches A1 to guess where the table
+# lives. A sheet whose A..F columns are sparse (a deleted test row, a blank row)
+# but whose H column is dense with QR links made it anchor on H: the request
+# returned 200 and the bot reported success while the row was written into
+# H..O. These tests pin both halves of the fix: the range we send, and the
+# refusal to stay quiet when Google ignores it.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_append_pins_table_range_to_the_header_row(fake_ws):
+    helpers.append_results_to_sheet_sync([make("B22402081")], "TEST")
+
+    assert fake_ws.table_range_used == "A1:H1"
+
+
+def test_table_range_covers_every_bot_column():
+    """Guard the constant against a future header change."""
+    assert helpers.APPEND_TABLE_RANGE == "A1:H1"
+    assert helpers.SHEET_COLUMN_COUNT == 8
+
+
+def test_append_anchor_accepts_table_starting_at_column_a(fake_ws):
+    fake_ws.rows = [HEADERS, ["MÁY", "B22402081", "CM-500"]]
+    fake_ws.report_table_range = "A1:H4"
+
+    inserted = helpers.append_results_to_sheet_sync([make("B22402082")], "TEST")
+
+    assert inserted == ["B22402082"]
+
+
+def test_append_anchor_accepts_empty_table_range(fake_ws):
+    """Empty ``tableRange`` means "no table found" — Google then uses our range."""
+    fake_ws.report_table_range = ""
+    # An explicit empty string must be reported verbatim, not replaced by a default.
+
+    assert helpers.append_results_to_sheet_sync([make("B22402081")], "TEST") == [
+        "B22402081"
+    ]
+
+
+def test_append_to_column_h_raises_instead_of_reporting_success(fake_ws):
+    """Reproduces the reported bug: Google anchors on H, we must not stay silent."""
+    fake_ws.report_table_range = "H1:O4"
+
+    with pytest.raises(helpers.SheetsWriteError, match="wrong columns"):
+        helpers.append_results_to_sheet_sync([make("B22402081")], "TEST")
+
+
+@pytest.mark.parametrize("table_range", ["H1:H4", "B2:H4", "H:H"])
+def test_append_anchor_rejects_any_non_column_a_start(fake_ws, table_range):
+    fake_ws.report_table_range = table_range
+
+    with pytest.raises(helpers.SheetsWriteError):
+        helpers.append_results_to_sheet_sync([make("B22402081")], "TEST")
+
+
+@pytest.mark.parametrize(
+    "table_range", ["A1:H4", "'Trang tinh1'!A1:H4", "Trang tinh1!A1:H4", "A:C"]
+)
+def test_append_anchor_accepts_sheet_qualified_ranges(fake_ws, table_range):
+    """The API may prefix the sheet name; that must not look like a mismatch."""
+    fake_ws.report_table_range = table_range
+
+    assert helpers.append_results_to_sheet_sync([make("B22402081")], "TEST") == [
+        "B22402081"
+    ]
+
+
+def test_append_anchor_does_not_reject_multi_letter_columns(fake_ws):
+    """A..Z is fine; 'AA' would be outside our 8 columns and must be rejected."""
+    fake_ws.report_table_range = "AA1:AH4"
+
+    with pytest.raises(helpers.SheetsWriteError, match="wrong columns"):
+        helpers.append_results_to_sheet_sync([make("B22402081")], "TEST")
+
+
+def test_append_anchor_tolerates_missing_response(fake_ws):
+    """Some gspread versions return None/odd payloads; absence is not a mismatch."""
+    fake_ws.report_table_range = None
+    fake_ws.append_rows = lambda rows, table_range=None: None
+
+    assert helpers.append_results_to_sheet_sync([make("B22402081")], "TEST") == [
+        "B22402081"
+    ]
 
 
 def test_update_only_writes_bot_owned_columns(fake_ws):

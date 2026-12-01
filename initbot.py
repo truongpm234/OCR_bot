@@ -22,6 +22,7 @@ from telegram.ext import (
 from bot.services.sheet_service import SheetService
 from bot.services.duplicate_service import DuplicateService
 from bot.services import qr_service
+from bot.ui import field_picker as _picker
 from app.helpers import (
     extract_row_data_for_update,
     SheetsUnavailableError,
@@ -104,6 +105,8 @@ except ValueError:
 # Conversation States
 # ─────────────────────────────────────────────
 SELECT_ENGINE, SELECT_STATUS, CONFIRM_RESULT, EDIT_FIELD, CONFIRM_SAVE, FIND_ASK_EDIT, MMTB_WARN, DUP_WARN = range(8)
+#: Menu listing every editable field, so one tap jumps straight to it.
+EDIT_PICK = 12
 
 # ─────────────────────────────────────────────
 # Bot State Machine
@@ -198,6 +201,11 @@ CB_FIND_EDIT_AGAIN = "find_save:edit_again"
 CB_MANUAL_SAVE     = "manual_save:confirm"
 CB_MANUAL_EDIT     = "manual_save:edit_again"
 CB_SKIP_FIELD      = "edit:skip"
+# Field-picker menu (logic lives in bot/ui/field_picker.py so it is unit-tested
+# without booting the bot): pick:<field index>, then done / restart.
+CB_PICK_PREFIX     = _picker.CB_PICK_PREFIX
+CB_PICK_DONE       = _picker.CB_PICK_DONE
+CB_PICK_RESTART    = _picker.CB_PICK_RESTART
 # OCR validation warning flow
 CB_MMTB_FORCE_SAVE = "mmtb_warn:force_save"
 CB_MMTB_EDIT       = "mmtb_warn:edit"
@@ -1518,6 +1526,10 @@ async def _ask_next_field(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
     idx = context.user_data["field_index"]
     kv  = context.user_data["kv"]
 
+    # The "pick another field" shortcut is offered everywhere except the
+    # single-field MMTB fix (that flow must stay on one field by design).
+    picker_allowed = not context.user_data.get("mmtb_single_edit")
+
     if idx >= len(FIELDS):
         # All fields processed → show corrected summary
         return await _show_correction_summary(context, chat_id)
@@ -1540,33 +1552,196 @@ async def _ask_next_field(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
                 InlineKeyboardButton("↩️ Giữ nguyên", callback_data="status:keep"),
                 InlineKeyboardButton("⏭️ Bỏ qua", callback_data="edit:skip"),
             ],
+            *(_picker_shortcut_row() if picker_allowed else []),
         ]
         await context.bot.send_message(
             chat_id=chat_id,
             text=(
-                f"📝 *({progress}) {label}*\n\n"
-                f"Hiện tại: `{current}`\n\n"
+                f"📝 <b>({progress}) {label}</b>\n\n"
+                f"Hiện tại: <code>{html.escape(current)}</code>\n\n"
                 "Chọn trạng thái mới:"
             ),
             reply_markup=InlineKeyboardMarkup(keyboard),
-            parse_mode="Markdown",
+            parse_mode="HTML",
         )
     else:
         keyboard = [[
             InlineKeyboardButton("↩️ Giữ nguyên", callback_data="edit:keep"),
             InlineKeyboardButton("⏭️ Bỏ qua", callback_data="edit:skip"),
         ]]
+        if picker_allowed:
+            keyboard += _picker_shortcut_row()
         await context.bot.send_message(
             chat_id=chat_id,
             text=(
-                f"📝 *({progress}) {label}*\n\n"
-                f"Hiện tại: `{current}`\n\n"
+                f"📝 <b>({progress}) {label}</b>\n\n"
+                f"Hiện tại: <code>{html.escape(current)}</code>\n\n"
                 "Nhập giá trị mới, hoặc bấm nút để giữ nguyên:"
             ),
             reply_markup=InlineKeyboardMarkup(keyboard),
-            parse_mode="Markdown",
+            parse_mode="HTML",
         )
     return EDIT_FIELD
+
+
+# ─────────────────────────────────────────────
+# Field-picker menu — jump straight to the field you want to fix
+#
+# The sequential loop above asks for all six fields in order, which is right
+# during OCR review but wrong when you already know which value is wrong: you
+# had to press "skip" for every preceding field. The picker shows all six at
+# once and jumps to the chosen one.
+# ─────────────────────────────────────────────
+def _field_slot(key: str) -> int:
+    """Index of ``key`` inside :data:`FIELDS`, or -1."""
+    return _picker.field_slot(FIELDS, key)
+
+
+def _short_value(value: str, limit: int = 22) -> str:
+    """Trim a value for a button label (Telegram caps labels at 64 bytes)."""
+    return _picker.short_value(value, limit)
+
+
+def _picker_shortcut_row():
+    """One row offering the field menu from inside the sequential loop."""
+    return [
+        [
+            InlineKeyboardButton(label, callback_data=data)
+            for label, data in _picker.picker_shortcut_row()
+        ]
+    ]
+
+
+def _picker_markup(kv: dict) -> InlineKeyboardMarkup:
+    """One button per field (showing its current value), then Done / Restart."""
+    rows = _picker.picker_rows(FIELDS, kv, lambda key: _get_kv(kv, key))
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton(label, callback_data=data) for label, data in row]
+            for row in rows
+        ]
+    )
+
+
+async def _show_field_picker(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    *,
+    edit_message=None,
+    note: str = "",
+):
+    """Render the field menu; ``edit_message`` rewrites an existing message."""
+    kv = context.user_data.get("kv", {})
+    text = (
+        "✏️ <b>Chọn thông tin cần sửa</b>\n\n"
+        "Bấm vào trường muốn sửa — không cần đi qua các trường khác.\n"
+        "Sửa xong, bấm <b>✅ Xong, lưu lại</b>."
+    )
+    if note:
+        text = f"{note}\n\n{text}"
+
+    markup = _picker_markup(kv)
+    if edit_message is not None:
+        await edit_message(text=text, reply_markup=markup, parse_mode="HTML")
+    else:
+        await context.bot.send_message(
+            chat_id=chat_id, text=text, reply_markup=markup, parse_mode="HTML"
+        )
+    return EDIT_PICK
+
+
+async def _prompt_field(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int, idx: int, edit_message=None
+) -> int:
+    """Ask for one field's value, remembering which slot to return to.
+
+    Unlike :func:`_ask_next_field` this does not advance a cursor: once the
+    value is answered the flow returns to the field menu.
+    """
+    label, key = FIELDS[idx]
+    current = html.escape(_get_kv(context.user_data.get("kv", {}), key))
+    context.user_data["picker_index"] = idx
+
+    text = f"📝 <b>{label}</b>\n\nHiện tại: <code>{current}</code>\n\nNhập giá trị mới:"
+
+    if key == "status":
+        keyboard = [
+            [
+                InlineKeyboardButton("🟢 Đang hoạt động", callback_data="status:active"),
+                InlineKeyboardButton("🔴 Ngưng hoạt động", callback_data="status:inactive"),
+            ],
+            [
+                InlineKeyboardButton("⚠️ Đã thanh lý", callback_data="status:disposed"),
+                InlineKeyboardButton("🏷️ Chưa dán tem", callback_data="status:no_label"),
+            ],
+            [InlineKeyboardButton("↩️ Quay lại danh sách", callback_data=CB_PICK_DONE)],
+        ]
+        markup = InlineKeyboardMarkup(keyboard)
+    else:
+        markup = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("↩️ Quay lại danh sách", callback_data=CB_PICK_DONE)]]
+        )
+
+    if edit_message is not None:
+        await edit_message(text=text, reply_markup=markup, parse_mode="HTML")
+    else:
+        await context.bot.send_message(
+            chat_id=chat_id, text=text, reply_markup=markup, parse_mode="HTML"
+        )
+    return EDIT_FIELD
+
+
+async def handle_pick_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle the field menu: jump to a field, finish, or restart."""
+    query = update.callback_query
+    await query.answer()
+
+    data = query.data or ""
+    kind, idx = _picker.parse_pick_target(data)
+
+    if kind == "done":
+        # If a field is open (picker_index set) we came from a field prompt;
+        # otherwise the menu was a detour from the sequential loop, so resume it.
+        if context.user_data.get("picker_index") is not None:
+            context.user_data.pop("picker_index", None)
+            return await _show_correction_summary(context, query.message.chat_id)
+
+        context.user_data.pop("picker_index", None)
+        return await _ask_next_field(context, query.message.chat_id)
+
+    if kind == "restart":
+        context.user_data.pop("picker_index", None)
+        context.user_data["field_index"] = 0
+        await query.edit_message_text(
+            "🔁 <b>Sửa lại từ đầu...</b>\n\nGửi <code>-</code> nếu muốn giữ nguyên.",
+            parse_mode="HTML",
+        )
+        return await _ask_next_field(context, query.message.chat_id)
+
+    if kind == "menu":
+        return await _show_field_picker(
+            context, query.message.chat_id, edit_message=query.edit_message_text
+        )
+
+    if kind != "field" or not 0 <= idx < len(FIELDS):
+        # Stale button (field list changed) — show the menu again rather than crash.
+        logging.info(f"[PICKER] Ignoring unknown callback data: {data!r}")
+        return await _show_field_picker(
+            context, query.message.chat_id, edit_message=query.edit_message_text
+        )
+
+    return await _prompt_field(
+        context, query.message.chat_id, idx, edit_message=query.edit_message_text
+    )
+
+
+async def _back_to_picker(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int, note: str = ""
+) -> int:
+    """Return to the field menu after a value was applied."""
+    context.user_data.pop("picker_index", None)
+    context.user_data.pop("mmtb_single_edit", None)
+    return await _show_field_picker(context, chat_id, note=note)
 
 
 # ═════════════════════════════════════════════
@@ -1598,17 +1773,18 @@ async def handle_field_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     if user_input == "-":
         current = _get_kv(kv, key)
-        await update.message.reply_text(
-            f"↩️ Giữ nguyên *{label}*: `{current}`",
-            parse_mode="Markdown",
-        )
+        note = f"↩️ Giữ nguyên <b>{label}</b>: <code>{html.escape(current)}</code>"
     else:
         kv[key] = user_input
         context.user_data["kv"] = kv
-        await update.message.reply_text(
-            f"✔️ Đã cập nhật *{label}*: `{user_input}`",
-            parse_mode="Markdown",
-        )
+        note = f"✔️ Đã cập nhật <b>{label}</b>: <code>{html.escape(user_input)}</code>"
+
+    # Started from the field menu → go back to it instead of marching forward.
+    if context.user_data.get("picker_index") is not None:
+        await update.message.reply_text(note, parse_mode="HTML")
+        return await _back_to_picker(context, update.message.chat_id, note)
+
+    await update.message.reply_text(note, parse_mode="HTML")
 
     if context.user_data.get("mmtb_single_edit"):
         context.user_data.pop("mmtb_single_edit", None)
@@ -1637,18 +1813,17 @@ async def handle_status_callback(update: Update, context: ContextTypes.DEFAULT_T
 
     if status_data == "status:keep":
         chosen_status = _get_kv(kv, key)
-        await query.edit_message_text(
-            text=f"↩️ Giữ nguyên *{label}*: `{chosen_status}`",
-            parse_mode="Markdown",
-        )
+        note = f"↩️ Giữ nguyên <b>{label}</b>: <code>{html.escape(chosen_status)}</code>"
+        await query.edit_message_text(text=note, parse_mode="HTML")
     else:
         chosen_status = status_map.get(status_data, "—")
         kv[key] = chosen_status
         context.user_data["kv"] = kv
-        await query.edit_message_text(
-            text=f"✔️ Đã cập nhật *{label}*: `{chosen_status}`",
-            parse_mode="Markdown",
-        )
+        note = f"✔️ Đã cập nhật <b>{label}</b>: <code>{html.escape(chosen_status)}</code>"
+        await query.edit_message_text(text=note, parse_mode="HTML")
+
+    if context.user_data.get("picker_index") is not None:
+        return await _back_to_picker(context, query.message.chat_id, note)
 
     # Advance to next field
     context.user_data["field_index"] = idx + 1
@@ -1683,9 +1858,16 @@ async def handle_edit_keep_callback(update: Update, context: ContextTypes.DEFAUL
             return EDIT_FIELD
 
     await query.edit_message_text(
-        text=f"↩️ Giữ nguyên *{label}*: `{current}`",
-        parse_mode="Markdown",
+        text=f"↩️ Giữ nguyên <b>{label}</b>: <code>{html.escape(current)}</code>",
+        parse_mode="HTML",
     )
+
+    if context.user_data.get("picker_index") is not None:
+        return await _back_to_picker(
+            context,
+            query.message.chat_id,
+            f"↩️ Giữ nguyên <b>{label}</b>: <code>{html.escape(current)}</code>",
+        )
 
     if context.user_data.get("mmtb_single_edit"):
         context.user_data.pop("mmtb_single_edit", None)
@@ -1711,24 +1893,20 @@ async def handle_edit_skip_callback(update: Update, context: ContextTypes.DEFAUL
         # Manual-add flow: Mã MMTB → CHƯA CÓ MÃ; other fields → blank
         if key == "Mã MMTB":
             kv[key] = "CHƯA CÓ MÃ"
-            await query.edit_message_text(
-                text=f"⏭️ Bỏ qua *{label}* → sẽ lưu là `CHƯA CÓ MÃ`",
-                parse_mode="Markdown",
-            )
+            note = f"⏭️ Bỏ qua <b>{label}</b> → sẽ lưu là <code>CHƯA CÓ MÃ</code>"
         else:
             kv[key] = ""
-            await query.edit_message_text(
-                text=f"⏭️ Đã bỏ qua *{label}*",
-                parse_mode="Markdown",
-            )
+            note = f"⏭️ Đã bỏ qua <b>{label}</b>"
         context.user_data["kv"] = kv
+        await query.edit_message_text(text=note, parse_mode="HTML")
     else:
         # /f re-edit flow or warning re-edit flow: skip = keep existing value unchanged
         current = _get_kv(kv, key)
-        await query.edit_message_text(
-            text=f"⏭️ Bỏ qua — giữ nguyên *{label}*: `{current}`",
-            parse_mode="Markdown",
-        )
+        note = f"⏭️ Bỏ qua — giữ nguyên <b>{label}</b>: <code>{html.escape(current)}</code>"
+        await query.edit_message_text(text=note, parse_mode="HTML")
+
+    if context.user_data.get("picker_index") is not None:
+        return await _back_to_picker(context, query.message.chat_id, note)
 
     if context.user_data.get("mmtb_single_edit"):
         context.user_data.pop("mmtb_single_edit", None)
@@ -1827,11 +2005,11 @@ async def new_manual_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
         "✍️ <b>Thêm thiết bị thủ công</b>\n\n"
-        "Nhập thông tin cho từng trường. Bấm <b>↩️ Giữ nguyên</b> để giữ giá trị hiện tại, "
-        "hoặc <b>⏭️ Bỏ qua</b> để bỏ qua trường đó.\n\n"
+        "Chọn trường cần nhập bên dưới, hoặc nhập lần lượt theo thứ tự.\n\n"
         "💡 Nếu bỏ qua <b>Mã MMTB</b>, hệ thống sẽ ghi <code>CHƯA CÓ MÃ</code>.",
         parse_mode="HTML",
     )
+    await _show_field_picker(context, update.message.chat_id, note="Chọn trường để nhập:")
     return await _ask_next_field(context, update.message.chat_id)
 
 
@@ -1990,12 +2168,13 @@ async def handle_find_edit_choice(update: Update, context: ContextTypes.DEFAULT_
     context.user_data["field_index"]    = 0
     context.user_data["is_find_edit"]   = True   # signals save → update, not append
 
+    # Straight to the field menu: the record already exists, so the user knows
+    # which value is wrong and should not have to skip the other five.
     await query.edit_message_text(
-        "✏️ *Bắt đầu sửa thông tin...*\n\n"
-        "Nhập giá trị mới hoặc bấm nút *Giữ nguyên* để giữ giá trị cũ.",
-        parse_mode="Markdown",
+        "✏️ <b>Sửa thông tin thiết bị</b>\n\nChọn trường cần sửa:",
+        parse_mode="HTML",
     )
-    return await _ask_next_field(context, query.message.chat_id)
+    return await _show_field_picker(context, query.message.chat_id)
 
 
 # ─────────────────────────────────────────────
@@ -2743,6 +2922,11 @@ conv_handler = ConversationHandler(
             CallbackQueryHandler(handle_status_callback,    pattern="^status:"),
             CallbackQueryHandler(handle_edit_keep_callback, pattern="^edit:keep"),
             CallbackQueryHandler(handle_edit_skip_callback, pattern="^edit:skip"),
+            CallbackQueryHandler(handle_pick_callback,      pattern=f"^{CB_PICK_PREFIX}"),
+        ],
+        # Field menu: jump straight to one field, or finish / restart.
+        EDIT_PICK: [
+            CallbackQueryHandler(handle_pick_callback, pattern=f"^{CB_PICK_PREFIX}"),
         ],
         CONFIRM_SAVE: [
             CallbackQueryHandler(handle_save_confirmation,        pattern="^save:"),
