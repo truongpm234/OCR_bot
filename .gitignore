@@ -38,6 +38,11 @@ images/
 # Generated QR label exports (see scratch/backfill_qr.py)
 scratch/qr_out/
 
+# One-off debug dumps and scratch notes - not part of the product
+scratch/*.txt
+scratch/*.js
+scratch/*.log
+
 # Test / tooling caches
 .pytest_cache/
 .coverage
