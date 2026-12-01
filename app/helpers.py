@@ -937,6 +937,67 @@ def extract_row_data(kv: Dict[str, str]) -> List[str]:
     return row + [note, build_qr_lookup_url(code), inspected or today_ddmmyyyy()]
 
 
+#: Canonical key for column A. ``extract_row_data*`` and the bot's ``FIELDS``
+#: must agree, otherwise a value is read from one key and written from another.
+MACHINE_NAME_KEY = "machine_name"
+#: Spellings accepted when *reading* column A from an OCR or UI dict.
+MACHINE_NAME_ALIASES = (
+    MACHINE_NAME_KEY,
+    "TÊN MMTB",
+    "tên mmtb",
+    "tên thiết bị",
+    "ten thiet bi",
+    "machine name",
+)
+
+#: A value shaped like a plant coordinate ("B11-12", "C12 (AH2)", "A23").
+#: Column A holds a machine *name*, so such a value means the columns were
+#: mixed up somewhere upstream.
+_POSITION_LIKE = re.compile(
+    r"^[A-Z]{1,4}\s?\d{1,4}(?:\s?[-/]\s?\d{1,4})?(?:\s*\([^)]{1,20}\))?$"
+)
+
+
+def looks_like_position(value: str) -> bool:
+    """True when ``value`` is shaped like a plant coordinate, not a name."""
+    if not value:
+        return False
+    return bool(_POSITION_LIKE.match(str(value).strip().upper()))
+
+
+def _resolve_machine_name(kv: Dict[str, str]) -> str:
+    """Read column A with the same alias rules as ``get_standardized_value``.
+
+    The old implementation hand-rolled its own lookup (trying ``machine_name``
+    and then a few hard-coded spellings), so column A resolved differently from
+    every other field. That asymmetry is what let a dict keyed one way be
+    written from a value read the other way.
+    """
+    if not kv:
+        return ""
+
+    aliases = {_normalize(a) for a in MACHINE_NAME_ALIASES}
+
+    # Pass 1: exact key.
+    for key in MACHINE_NAME_ALIASES:
+        if key in kv and kv[key] is not None:
+            value = str(kv[key]).strip()
+            if value:
+                return value
+
+    # Pass 2/3: case- and diacritic-insensitive key match.
+    for key, value in kv.items():
+        if value is None:
+            continue
+        text = str(value).strip()
+        if not text:
+            continue
+        if _normalize(key) in aliases:
+            return text
+
+    return ""
+
+
 def extract_row_data_for_update(kv: Dict[str, str]) -> List[str]:
     """Standardise a key-value mapping into the 6 bot-owned columns (A..F).
 
@@ -946,23 +1007,8 @@ def extract_row_data_for_update(kv: Dict[str, str]) -> List[str]:
     if not kv:
         return [""] * SHEET_UPDATE_COLUMN_COUNT
 
-    # Extract machine name using robust standard fallbacks
-    machine_name = ""
-    for k in ["machine_name", "TÊN MMTB", "tên mmtb", "tên thiết bị", "machine name"]:
-        if k in kv:
-            machine_name = kv[k]
-            break
-        # Case insensitive fallback
-        matched = False
-        for ok in kv:
-            if ok.lower().strip() == k.lower().strip():
-                machine_name = kv[ok]
-                matched = True
-                break
-        if matched:
-            break
+    machine_name = _resolve_machine_name(kv)
 
-    # Standardize other fields using the key mapping Aliases
     ma_mmtb = get_standardized_value(kv, "Mã MMTB")
     model = get_standardized_value(kv, "Model")
     xuong = get_standardized_value(kv, "Xưởng")
@@ -973,6 +1019,23 @@ def extract_row_data_for_update(kv: Dict[str, str]) -> List[str]:
     # Status is stored under the plain "status" key by the bot, but OCR may
     # return a Vietnamese label instead, so resolve it with the same pipeline.
     status_val = get_standardized_value(kv, "status")
+
+    # Guard the "position landed in the name column" corruption: column A must
+    # hold a name. If it looks like a coordinate while column E holds something
+    # name-shaped, the two were swapped -- swap them back instead of writing a
+    # row that can never be found again.
+    if looks_like_position(machine_name):
+        if vi_tri and not looks_like_position(vi_tri):
+            logger.warning(
+                f"[SHEET] Column A looked like a position ({machine_name!r}) and "
+                f"column E like a name ({vi_tri!r}); swapping to protect the row."
+            )
+            machine_name, vi_tri = vi_tri, machine_name
+        else:
+            logger.warning(
+                f"[SHEET] Column A value {machine_name!r} looks like a position, "
+                "not a machine name; writing it unchanged (nothing to swap in)."
+            )
 
     # If Model is empty but is written in the machine name, extract it
     if not model and machine_name and "model" in machine_name.lower():

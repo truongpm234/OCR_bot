@@ -49,7 +49,7 @@ This project delivers a dual-service architecture:
 - **Manual Equipment Addition (`/n`)**: Enter asset tags manually without a photo. Supports skipping unlabelled equipment, automatically storing `CHƯA CÓ MÃ`.
 - **Equipment Code Validation**: Validates all asset IDs against the factory code standard (`^B\d{8}$` — capital letter `B` followed by exactly 8 digits). Warnings let users correct mistakes or intentionally force-save non-standard tags.
 - **Sheet Duplicate Prevention**: Queries Google Sheets before persisting any record to prevent duplicate entries, warning the operator if a record with the same `Mã MMTB` already exists.
-- **Printable Equipment Labels (NEW)**: Every successful save returns a **printable label PNG** for that machine — the six data fields plus the inspection date, and a QR code emitted at **exactly 3x3 cm** at 300 DPI (print at 100% scale). Tape it on the machine; scanning the QR opens the bot on that asset's live sheet row. Re-issue any time with `/the [mã_mmtb]` (alias `/qr`). The QR stays scannable when printed small: error correction level **Q** (~25% recovery) and the full 4-module quiet zone. Vietnamese diacritics are rendered with a bundled Open Sans font (Apache-2.0, see `assets/fonts/`), so the label looks identical on Windows and on the Linux container. Set `LABEL_ENABLED=false` to go back to the plain QR photo. Batch saves still get one combined grid image.
+- **Printable Equipment Labels (NEW)**: Every successful save returns a **printable label PNG** for that machine — the six data fields plus the inspection date, and a QR code emitted at **exactly 3x3 cm** at 300 DPI (print at 100% scale). Tape it on the machine: **scanning the QR opens the bot and shows all 7 fields** (6 data fields + inspection date) read live from the sheet, plus buttons to edit that machine or re-print the label. Re-issue any time with `/the [mã_mmtb]` (alias `/qr`). The QR stays scannable when printed small: error correction level **Q** (~25% recovery) and the full 4-module quiet zone. Vietnamese diacritics are rendered with a bundled Open Sans font (Apache-2.0, see `assets/fonts/`), so the label looks identical on Windows and on the Linux container. Set `LABEL_ENABLED=false` to go back to the plain QR photo. Batch saves still get one combined grid image.
 
 
 ### Extracted Machine Tag Fields
@@ -85,6 +85,7 @@ Guarantees enforced by `tests/test_sheet_write_contract.py`:
 - `QRCODE` (H) holds `https://t.me/<bot>?start=<Mã MMTB>`, so scanning the sheet itself also works.
 - `NGÀY KIỂM TRA` (I) defaults to today (`dd/mm/yyyy`, factory timezone) on insert and is printed on the label. It is **not** overwritten by the `/f` edit flow, so the operator can back-date it.
 - A label is **only** issued for rows that were actually written.
+- Column A (`TÊN MMTB`) must hold a **machine name**. If the value about to be written there looks like a plant coordinate (`B11-12`, `A23`, `RHT1`), `extract_row_data_for_update` swaps it back with column E when E holds a name, and the `/f` save step **refuses to write** when nothing can be swapped — a corrupted name column makes the record unfindable, so a clear message beats a silent overwrite.
 
 ### QR Payload
 ```

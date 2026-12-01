@@ -23,6 +23,7 @@ from bot.services.sheet_service import SheetService
 from bot.services.duplicate_service import DuplicateService
 from bot.services import label_service, qr_service
 from bot.ui import field_picker as _picker
+from app import helpers
 from app.helpers import (
     extract_row_data_for_update,
     SheetsUnavailableError,
@@ -259,6 +260,11 @@ def status_keyboard(rows: int = 2) -> List[List[InlineKeyboardButton]]:
 #     return val or "—"
 
 _KEY_ALIASES: dict[str, list[str]] = {
+    # Column A is keyed "machine_name" in the sheet and in FIELDS, but older
+    # dicts spell it "TÊN MMTB"/"tên thiết bị". Without these aliases the value
+    # resolved to "—" here while the writer still found it, which is how a
+    # field could be displayed from one source and written from another.
+    "machine_name": ["ten mmtb", "tên mmtb", "ten thiet bi", "tên thiết bị", "machine name"],
     "Model":   ["model", "mo hinh"],
     "Xưởng":  ["xuong", "xuong san xuat", "nha may"],
     "Vị trí": ["vi tri", "vi tri ", "vitri", "tri"],
@@ -287,11 +293,14 @@ def _get_kv(kv: dict, key: str) -> str:
         if _normalize(k) == norm_key:
             return v.strip() or "—"
 
-    # 4. Alias fallback
-    aliases = _KEY_ALIASES.get(key, [])
-    for k, v in kv.items():
-        if _normalize(k) in aliases:
-            return v.strip() or "—"
+    # 4. Alias fallback. The aliases are normalised too: comparing a stripped
+    # key against a raw list missed every accented alias ("tên mmtb"), so
+    # column A resolved to "—" while the writer still wrote the real value.
+    aliases = {_normalize(a) for a in _KEY_ALIASES.get(key, [])}
+    if aliases:
+        for k, v in kv.items():
+            if _normalize(k) in aliases:
+                return v.strip() or "—"
 
     return "—"
 
@@ -800,18 +809,26 @@ async def _handle_start_deeplink(update: Update, context: ContextTypes.DEFAULT_T
         reply_markup=_build_equipment_card_buttons(code),
     )
 
-    # Refresh the QR too: the label on the machine may be outdated.
-    await _send_equipment_qr(context, message.chat_id, kv)
+    # No label image here: scanning the code is a *lookup*, and the operator
+    # only wants the 7 fields. The label can be re-printed on demand via the
+    # button below (or /the <code>).
     return ConversationHandler.END
 
 
 def _build_equipment_card_text(kv: dict, row_index: int) -> str:
-    """Render a sheet row as an HTML card."""
+    """Render a sheet row as an HTML card — all 7 fields the label carries.
+
+    Scanning the QR on a machine's label opens the bot with the asset code, and
+    the operator must see exactly what is printed on that label (6 data fields
+    plus the inspection date), read live from the sheet.
+    """
     def field(label: str, key: str) -> str:
-        value = (kv.get(key) or "").strip()
+        value = _get_kv(kv, key)
+        value = "" if value == "—" else value
         return f"{label}: <b>{html.escape(value) if value else '—'}</b>\n"
 
-    code = (kv.get("Mã MMTB") or "").strip()
+    code = _get_kv(kv, "Mã MMTB")
+    code = "" if code == "—" else code
     return (
         "🔳 <b>THÔNG TIN THIẾT BỊ</b>\n"
         f"<i>(dòng {row_index} trong Google Sheets)</i>\n\n"
@@ -821,6 +838,7 @@ def _build_equipment_card_text(kv: dict, row_index: int) -> str:
         + field("🏭 Xưởng", "Xưởng")
         + field("📍 Vị trí", "Vị trí")
         + field("⚡ Trạng thái", "status")
+        + field("📅 Ngày kiểm tra", "NGÀY KIỂM TRA")
         + field("📝 Ghi chú", "note")
         + f"\n🔗 <code>{html.escape(code) if code else '—'}</code>"
     )
@@ -832,7 +850,7 @@ def _build_equipment_card_buttons(code: str) -> InlineKeyboardMarkup:
         buttons.append(
             [InlineKeyboardButton("✏️ Sửa thiết bị này", callback_data=f"qr_edit:{code}")]
         )
-    buttons.append([InlineKeyboardButton("🔳 Gửi lại mã QR", callback_data=f"qr_again:{code}")])
+    buttons.append([InlineKeyboardButton("🖨️ In lại thẻ (QR 3×3cm)", callback_data=f"qr_again:{code}")])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -2265,6 +2283,30 @@ async def handle_find_save_confirmation(update: Update, context: ContextTypes.DE
         # NOTE (G) and QRCODE (H) survives the edit.
         row_data = extract_row_data_for_update(kv)
 
+        # Last line of defence: column A must hold a machine name. If it looks
+        # like a plant coordinate the kv dict is inconsistent (the reported
+        # "TÊN MMTB became the position I just edited" bug), so refuse rather
+        # than overwrite the row with data that can never be searched again.
+        if helpers.looks_like_position(row_data[0]):
+            logging.error(
+                f"[FIND_UPDATE] Refusing to write: column A would be "
+                f"{row_data[0]!r}, which looks like a position. kv keys={list(kv)}"
+            )
+            await context.bot.send_message(
+                chat_id=query.message.chat_id,
+                text=(
+                    "⚠️ <b>Không ghi vào Google Sheets.</b>\n\n"
+                    f"Tên thiết bị đang là <code>{html.escape(row_data[0])}</code> "
+                    "— trông giống <b>vị trí</b> chứ không phải tên máy, nên có thể "
+                    "hai trường đã bị lẫn.\n\n"
+                    "Dùng <code>/f " + html.escape(mmtb_code or "") + "</code> mở lại "
+                    "và sửa trường <b>🏷️ Tên thiết bị</b> trước khi lưu."
+                ),
+                parse_mode="HTML",
+            )
+            context.user_data.clear()
+            return ConversationHandler.END
+
         success = await sheet_service.update_row_in_sheet(row_index, row_data, "FIND_UPDATE")
 
         if success:
@@ -3012,9 +3054,24 @@ async def handle_qr_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return ConversationHandler.END
 
     if action == "qr_again":
-        sent = await _send_equipment_qr(context, query.message.chat_id, {"Mã MMTB": code})
+        # Fetch the full record first: the label prints six fields plus the
+        # inspection date, so sending only {"Mã MMTB": code} produced a label
+        # full of "—".
+        try:
+            record = await sheet_service.lookup_row_by_mmtb_raise_errors(code)
+        except Exception:
+            logging.exception("[QR CALLBACK] Lookup failed for label re-print")
+            record = None
+
+        if not record:
+            await query.answer(
+                "Không tải được dữ liệu thiết bị để in thẻ.", show_alert=True
+            )
+            return ConversationHandler.END
+
+        sent = await _send_equipment_qr(context, query.message.chat_id, record["kv"])
         if not sent:
-            await query.answer("Không tạo được mã QR.", show_alert=True)
+            await query.answer("Không tạo được thẻ.", show_alert=True)
         return ConversationHandler.END
 
     if action == "qr_edit":
