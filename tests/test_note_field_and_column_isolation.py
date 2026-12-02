@@ -413,6 +413,74 @@ def test_label_logo_is_drawn_at_double_the_old_size():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# 7. The menu's NOTE buttons must be handled while the picker is open
+# ─────────────────────────────────────────────────────────────────────────────
+def test_edit_pick_state_handles_note_callbacks():
+    """``note:*`` taps arrive in EDIT_PICK; without a handler they vanish silently.
+
+    This is the bug that made \"Nhập / sửa ghi chú\" look dead: Telegram answered
+    200 OK, the bot logged nothing, and no prompt appeared.
+    """
+    from telegram import Update
+    from telegram.ext import CallbackQueryHandler
+
+    states = initbot.conv_handler.states
+    handlers = states.get(initbot.EDIT_PICK) or []
+
+    note_handlers = [
+        h for h in handlers
+        if isinstance(h, CallbackQueryHandler) and h.pattern.match("note:write")
+    ]
+
+    assert note_handlers, "EDIT_PICK has no handler for note:write"
+
+
+@pytest.mark.parametrize(
+    "callback,expected",
+    [
+        ("note:nc", "Không mã"),
+        ("note:hold", "Dừng chờ kế hoạch"),
+        ("note:recheck", "Kiểm tra lại"),
+    ],
+)
+def test_one_tap_note_presets_write_the_expected_phrase(callback, expected):
+    assert initbot.NOTE_PRESETS[callback] == expected
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 8. A machine with no plate gets a generated, unique code
+# ─────────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("blank", [None, "", "  ", "-", "—", "N/A"])
+def test_blank_mmtb_is_recognised(blank):
+    from app.utils.validators import is_blank_mmtb
+
+    assert is_blank_mmtb(blank) is True
+
+
+def test_generated_mmtb_encodes_the_date_and_time():
+    from datetime import datetime
+
+    from app.utils.validators import generate_mmtb_code
+
+    code = generate_mmtb_code(datetime(2026, 12, 2, 1, 36, 57))
+
+    assert code == "NG021226013657"
+    # It can never be mistaken for a real B######## plate.
+    assert not code.startswith("B")
+
+
+def test_generated_codes_differ_between_seconds():
+    from datetime import datetime
+
+    from app.utils.validators import generate_mmtb_code
+
+    first = generate_mmtb_code(datetime(2026, 12, 2, 1, 36, 57))
+    second = generate_mmtb_code(datetime(2026, 12, 2, 1, 36, 58))
+
+    assert first != second
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # 4. A successful save must still reach the label/QR + sheet embed
 # ─────────────────────────────────────────────────────────────────────────────
 @pytest.mark.asyncio
