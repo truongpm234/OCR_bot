@@ -39,7 +39,11 @@ from app.config.factory_structure import FACTORY_STRUCTURE
 import unicodedata
 import re
 import html
-from app.utils.validators import validate_mmtb
+from app.utils.validators import (
+    generate_mmtb_code,
+    is_blank_mmtb,
+    validate_mmtb,
+)
 
 
 
@@ -221,6 +225,18 @@ CB_DUP_CANCEL      = "dup_warn:cancel"
 CB_NOTE_WRITE      = "note:write"
 CB_NOTE_SKIP       = "note:skip"
 CB_NOTE_CLEAR      = "note:clear"
+#: One-tap notes for the three situations the shop floor actually reports.
+#: They write a fixed phrase instead of making the operator type on a phone.
+CB_NOTE_NO_CODE    = "note:nc"      # Không mã
+CB_NOTE_ON_HOLD    = "note:hold"    # Dừng chờ kế hoạch
+CB_NOTE_REINSPECT  = "note:recheck" # Kiểm tra lại
+
+#: Text written to column G by each one-tap note button.
+NOTE_PRESETS = {
+    CB_NOTE_NO_CODE: "Không mã",
+    CB_NOTE_ON_HOLD: "Dừng chờ kế hoạch",
+    CB_NOTE_REINSPECT: "Kiểm tra lại",
+}
 
 # Fields to loop through during correction: (display label, key_value dict key)
 FIELDS = [
@@ -1626,6 +1642,18 @@ async def handle_note_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return ENTER_NOTE
 
+    if data in NOTE_PRESETS:
+        # One-tap notes: store the canned phrase and report it, then go back to
+        # wherever the operator came from (menu or save).
+        phrase = NOTE_PRESETS[data]
+        context.user_data.setdefault("kv", {})[NOTE_KEY] = phrase
+        _mark_edited(context, NOTE_KEY)
+        await query.edit_message_text(
+            f"✔️ Đã ghi chú: <code>{html.escape(phrase)}</code>",
+            parse_mode="HTML",
+        )
+        return await _after_note_answered(context, query)
+
     if data == CB_NOTE_CLEAR:
         context.user_data.setdefault("kv", {})[NOTE_KEY] = ""
         _mark_edited(context, NOTE_KEY)
@@ -1790,15 +1818,59 @@ class _AnonymousUser:
 
 
 
+def _unique_mmtb_code(context: ContextTypes.DEFAULT_TYPE) -> str:
+    """Mint a ``NG<ddmmyyHHMMSS>`` code that does not exist in the sheet yet.
+
+    Two machines photographed in the same second would otherwise get the same
+    placeholder. The suffix ``-2``, ``-3``… is appended only when the base code
+    is already taken, so a normal save keeps the plain timestamp.
+    """
+    base = generate_mmtb_code()
+
+    # Prefer the already-loaded code list: a call to the Sheets API per machine
+    # would slow every save down for a case that is rare.
+    existing_codes = context.user_data.get("existing_mmtb_codes") or set()
+
+    code = base
+    suffix = 1
+    while code in existing_codes:
+        suffix += 1
+        code = f"{base}-{suffix}"
+
+    if suffix > 1:
+        logging.info(f"[MMTB_VALIDATION] Same-second collision on '{base}' → '{code}'")
+
+    return code
+
+
 async def _do_mmtb_validation_check(query, context, source: str) -> Optional[int]:
     """
     Checks if Mã MMTB is valid.
     If not valid, edits message to show warning and returns MMTB_WARN.
     Otherwise returns None.
     """
-    kv = context.user_data.get("kv", {})
-    mmtb = _get_kv(kv, "Mã MMTB").strip()
-    
+    kv = context.user_data.setdefault("kv", {})
+    mmtb = (kv.get("Mã MMTB") or "").strip()
+    if not mmtb:
+        # `_get_kv` renders an empty value as "—"; read the raw dict so a blocked
+        # machine is recognised as *blank*, not as the literal dash.
+        mmtb = _get_kv(kv, "Mã MMTB").strip()
+
+    # A machine with no asset plate is a normal case on the shop floor (the
+    # plate is missing or unreadable). Instead of blocking the save with a
+    # warning, mint a date-time code so the row is unique and traceable:
+    # NG + ddmmss... (see `generate_mmtb_code`). The operator can still edit it.
+    if is_blank_mmtb(mmtb):
+        generated = _unique_mmtb_code(context)
+        kv["Mã MMTB"] = generated
+        _mark_edited(context, "Mã MMTB")
+        context.user_data["kv"] = kv
+        logging.info(
+            f"[MMTB_VALIDATION] Blank code — generated '{generated}' "
+            f"source={source} user_id={query.from_user.id}"
+        )
+        return None
+
     if validate_mmtb(mmtb):
         return None
         
@@ -2151,9 +2223,17 @@ async def _prompt_field(
     # prompt (which knows how to clear it) instead of the generic field prompt.
     if _picker_slot_key(idx) == NOTE_KEY:
         current_note = (context.user_data.get("kv", {}).get(NOTE_KEY) or "").strip()
+        # Three one-tap answers cover the cases the shop floor reports, so the
+        # operator usually does not have to type on a phone at all; "Nhập ghi
+        # chú khác" is the free-text escape hatch.
         keyboard = InlineKeyboardMarkup(
             [
-                [InlineKeyboardButton("📝 Nhập / sửa ghi chú", callback_data=CB_NOTE_WRITE)],
+                [
+                    InlineKeyboardButton("⛔ Không mã", callback_data=CB_NOTE_NO_CODE),
+                    InlineKeyboardButton("⏸️ Dừng chờ kế hoạch", callback_data=CB_NOTE_ON_HOLD),
+                ],
+                [InlineKeyboardButton("🔁 Kiểm tra lại", callback_data=CB_NOTE_REINSPECT)],
+                [InlineKeyboardButton("📝 Nhập ghi chú khác", callback_data=CB_NOTE_WRITE)],
                 [InlineKeyboardButton("🗑️ Xóa ghi chú", callback_data=CB_NOTE_CLEAR)],
                 [InlineKeyboardButton("↩️ Quay lại danh sách", callback_data=CB_PICK_DONE)],
             ]
@@ -2161,6 +2241,8 @@ async def _prompt_field(
         text = (
             f"{NOTE_LABEL}\n\n"
             f"Hiện tại: <code>{html.escape(current_note) if current_note else '(trống)'}</code>\n\n"
+            "Chọn nhanh một ghi chú bên dưới, hoặc bấm "
+            "<b>📝 Nhập ghi chú khác</b> để tự viết.\n"
             "Ghi chú là <b>tùy chọn</b> — bỏ trống thì cột NOTE để nguyên."
         )
         if edit_message is not None:
@@ -2282,7 +2364,31 @@ async def handle_field_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     # Flow 1: manual-add Validation Guard
     if key == "Mã MMTB" and context.user_data.get("is_manual_add"):
-        target_val = _get_kv(kv, key) if user_input == "-" else user_input
+        # "-" means "leave it as is". When what is there is blank, mint a
+        # date-time code so the row can be saved at all — the old code compared
+        # `_get_kv`'s own "—" marker against the B# pattern and rejected it,
+        # leaving the operator stuck on a machine that simply has no plate.
+        target_val = (kv.get(key) or "").strip() if user_input == "-" else user_input
+
+        if is_blank_mmtb(target_val):
+            generated = _unique_mmtb_code(context)
+            kv[key] = generated
+            context.user_data["kv"] = kv
+            _mark_edited(context, key)
+            generated_note = (
+                f"✔️ Chưa có mã — đã tạo mã tạm: <code>{html.escape(generated)}</code>"
+            )
+            await update.message.reply_text(generated_note, parse_mode="HTML")
+            if context.user_data.get("picker_index") is not None:
+                return await _back_to_picker(
+                    context, update.message.chat_id, generated_note
+                )
+            if context.user_data.get("mmtb_single_edit"):
+                context.user_data.pop("mmtb_single_edit", None)
+                return await _show_correction_summary(context, update.message.chat_id)
+            context.user_data["field_index"] = idx + 1
+            return await _ask_next_field(context, update.message.chat_id)
+
         if not validate_mmtb(target_val):
             logging.warning(
                 f"[MMTB_VALIDATION] Invalid code '{target_val}' — source=manual_add user_id={update.effective_user.id}"
@@ -2398,6 +2504,20 @@ async def handle_edit_keep_callback(update: Update, context: ContextTypes.DEFAUL
 
     # Flow 1: manual-add Validation Guard
     if key == "Mã MMTB" and context.user_data.get("is_manual_add"):
+        # "Giữ nguyên" on a blank code is the same case as a machine with no
+        # plate: mint a traceable NG<date-time> code instead of blocking the save
+        # with a format warning the operator cannot act on.
+        if is_blank_mmtb(current):
+            generated = _unique_mmtb_code(context)
+            kv["Mã MMTB"] = generated
+            _mark_edited(context, key)
+            note = f"✔️ Chưa có mã — đã tạo mã tạm: <code>{html.escape(generated)}</code>"
+            await query.edit_message_text(text=note, parse_mode="HTML")
+            if context.user_data.get("picker_index") is not None:
+                return await _back_to_picker(context, query.message.chat_id, note)
+            context.user_data["field_index"] = idx + 1
+            return await _ask_next_field(context, query.message.chat_id)
+
         if not validate_mmtb(current):
             logging.warning(
                 f"[MMTB_VALIDATION] Invalid code '{current}' kept in manual_add — user_id={query.from_user.id}"
@@ -3548,6 +3668,12 @@ conv_handler = ConversationHandler(
         # Field menu: jump straight to one field, or finish / restart.
         EDIT_PICK: [
             CallbackQueryHandler(handle_pick_callback, pattern=f"^{CB_PICK_PREFIX}"),
+            # The NOTE prompt is *shown* from this state (see `_prompt_field`), so
+            # its buttons land here too. Without this line the menu's
+            # "📝 Nhập / sửa ghi chú" button matched no handler and Telegram
+            # silently dropped it — nothing happened and nothing was logged.
+            CallbackQueryHandler(handle_note_callback, pattern="^note:"),
+            MessageHandler(filters.TEXT & ~filters.COMMAND, handle_field_input),
         ],
         CONFIRM_SAVE: [
             CallbackQueryHandler(handle_save_confirmation,        pattern="^save:"),
