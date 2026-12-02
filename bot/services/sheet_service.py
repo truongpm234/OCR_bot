@@ -61,6 +61,20 @@ class SheetService:
 
         return await asyncio.to_thread(equipment_list_service.read_equipment_rows)
 
+    async def refresh_qr_cells(self, only_code: Optional[str] = None) -> Dict[str, object]:
+        """Rebuild the QRCODE cell (column H) from each row's current data.
+
+        Runs the blocking gspread read/write in a thread so polling is not
+        stalled. ``only_code`` limits the refresh to one machine; ``None``
+        refreshes every row. Returns the summary dict described in
+        :func:`bot.services.qr_refresh_service.refresh_qr_cells_sync`.
+        """
+        from bot.services import qr_refresh_service
+
+        return await asyncio.to_thread(
+            qr_refresh_service.refresh_qr_cells_sync, only_code
+        )
+
     async def update_row_in_sheet(
         self,
         row_index: int,

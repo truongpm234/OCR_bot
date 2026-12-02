@@ -252,7 +252,9 @@ async def test_bot_menu_advertises_manual_add(captured):
     assert "n" in names
     # Every advertised command must have a handler, or tapping it does nothing.
     names_in_menu = set(initbot.BOT_COMMANDS[i][0] for i in range(len(initbot.BOT_COMMANDS)))
-    assert names_in_menu <= {"n", "sua", "list", "x", "qr", "hdsd", "cancel", "help"}
+    assert names_in_menu <= {
+        "n", "sua", "list", "x", "qr", "qrrefresh", "hdsd", "cancel", "help"
+    }
     descriptions = {c.command: c.description for c in registered["commands"]}
     assert "thủ công" in descriptions["n"].lower()
 

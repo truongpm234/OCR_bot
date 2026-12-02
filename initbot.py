@@ -982,6 +982,87 @@ async def qr_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ─────────────────────────────────────────────
+# /qrrefresh command — rebuild the QRCODE cell (column H)
+# ─────────────────────────────────────────────
+async def qrrefresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """`/qrrefresh [mã]` — rebuild the QRCODE cell from the row's current data.
+
+    The QR payload embeds the machine's own fields, so it goes stale as soon as
+    a row is edited — from the bot or by hand in Google Sheets. Re-saving the
+    machine used to be the only way to refresh it, which is impossible for a row
+    someone typed into directly. This command reads the row as it is now and
+    rewrites column H only.
+    """
+    code = (context.args[0].strip() if context.args else "")
+
+    if code:
+        await update.message.reply_text(
+            f"🔄 Đang tạo lại QR cho <code>{html.escape(code)}</code>…",
+            parse_mode="HTML",
+        )
+    else:
+        await update.message.reply_text(
+            "🔄 Đang tạo lại QR cho <b>toàn bộ</b> thiết bị trong Google Sheets…\n"
+            "<i>(chỉ ghi lại những dòng có dữ liệu thay đổi)</i>",
+            parse_mode="HTML",
+        )
+
+    try:
+        summary = await sheet_service.refresh_qr_cells(code or None)
+    except Exception as exc:
+        logging.exception("[QR_REFRESH] Command failed")
+        await update.message.reply_text(
+            f"❌ <b>Không tạo lại được QR</b>\n\n<code>{html.escape(str(exc))}</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    if summary.get("error"):
+        await update.message.reply_text(
+            "❌ <b>Không truy cập được Google Sheets</b>\n\n"
+            f"<code>{html.escape(str(summary['error']))}</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    scanned = int(summary.get("scanned") or 0)
+    updated = int(summary.get("updated") or 0)
+    unchanged = int(summary.get("unchanged") or 0)
+    failed = int(summary.get("failed") or 0)
+    codes = summary.get("codes") or []
+
+    if code and scanned and not updated and not failed:
+        # The code was not found at all — say so instead of "0 updated", which
+        # reads like the refresh ran and found nothing to do.
+        await update.message.reply_text(
+            f"🔍 Không tìm thấy mã <code>{html.escape(code)}</code> trong Google Sheets.",
+            parse_mode="HTML",
+        )
+        return
+
+    lines = ["✅ <b>Đã tạo lại QR</b>", ""]
+    lines.append(f"📄 Đã đọc: <b>{scanned}</b> dòng")
+    lines.append(f"🔄 Cập nhật: <b>{updated}</b> dòng")
+    if unchanged:
+        lines.append(f"⏭️ Không đổi: <b>{unchanged}</b> dòng (QR đã đúng)")
+    if failed:
+        lines.append(f"⚠️ Lỗi: <b>{failed}</b> dòng (xem log)")
+
+    if codes:
+        shown = codes[:15]
+        lines.append("")
+        lines.append("🔖 Mã đã cập nhật: " + ", ".join(f"<code>{html.escape(c)}</code>" for c in shown))
+        if len(codes) > len(shown):
+            lines.append(f"<i>… và {len(codes) - len(shown)} mã khác.</i>")
+
+    if not updated and not failed:
+        lines.append("")
+        lines.append("<i>Tất cả QR đã khớp với dữ liệu hiện tại — không cần làm gì thêm.</i>")
+
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+# ─────────────────────────────────────────────
 # /start command
 # ─────────────────────────────────────────────
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1080,7 +1161,14 @@ GUIDE_SECTIONS: dict = {
         "<b>100%</b> (300 DPI) thì mã QR mới quét được.\n\n"
         "📷 Dòng 1 của QR chứa toàn bộ thông tin máy → quét bằng camera "
         "thường là thấy ngay, <b>không cần mạng</b>.\n"
-        "🔗 Dòng 2 là link mở bot để tra cứu dữ liệu <b>mới nhất</b> trên Sheets."
+        "🔗 Dòng 2 là link mở bot để tra cứu dữ liệu <b>mới nhất</b> trên Sheets.\n\n"
+        "<b>🔄 Tạo lại QR sau khi sửa dữ liệu</b>\n"
+        "<code>/qrrefresh &lt;Mã MMTB&gt;</code> — tạo lại QR cho một máy.\n"
+        "<code>/qrrefresh</code> — tạo lại cho <b>toàn bộ</b> sheet.\n\n"
+        "Mã QR chứa sẵn thông tin máy, nên khi bạn sửa dữ liệu — bằng bot "
+        "hoặc sửa tay trực tiếp trong Google Sheets — mã QR cũ sẽ <b>sai</b>. "
+        "Chạy <code>/qrrefresh</code> để bot đọc lại dòng đó và ghi mã mới vào "
+        "cột <b>QRCODE</b>. Bot chỉ ghi những dòng thật sự thay đổi."
     ),
     "CFG": (
         "⚙️ Cấu hình xưởng & vị trí",
@@ -2373,6 +2461,105 @@ async def handle_confirmation(update: Update, context: ContextTypes.DEFAULT_TYPE
 # ─────────────────────────────────────────────
 # Helper: send prompt for the current field
 # ─────────────────────────────────────────────
+# ─────────────────────────────────────────────
+# Machine-name suggestions (read from the sheet)
+# ─────────────────────────────────────────────
+#: ``user_data`` key holding the resolved suggestion list for this conversation.
+#:
+#: The callback carries only an index (Telegram caps ``callback_data`` at 64
+#: bytes, far too small for a Vietnamese machine name), so the list has to be
+#: kept here to resolve it. It is per-conversation on purpose: the sheet may
+#: change between two `/n` runs and a stale list would offer a deleted name.
+NAME_SUGGESTIONS_KEY = "name_suggestions"
+
+
+async def _load_name_suggestions(context: ContextTypes.DEFAULT_TYPE) -> list:
+    """Names already in the sheet, most-used first; ``[]`` on any failure.
+
+    Cached for the conversation so the sheet is read once per `/n` run rather
+    than once per field prompt. A read failure is logged and swallowed: the
+    operator must still be able to type the name by hand.
+    """
+    cached = context.user_data.get(NAME_SUGGESTIONS_KEY)
+    if cached is not None:
+        return cached
+
+    from bot.services import name_suggestion_service
+
+    try:
+        records = await sheet_service.list_equipment()
+        suggestions = name_suggestion_service.collect_name_suggestions(records)
+    except Exception as exc:
+        logging.warning(f"[NAME_SUGGEST] Could not read the sheet: {exc}")
+        suggestions = []
+
+    context.user_data[NAME_SUGGESTIONS_KEY] = suggestions
+    return suggestions
+
+
+def _name_suggestion_rows(suggestions: list) -> list:
+    """Inline-keyboard rows for the suggestions, as Telegram buttons."""
+    from bot.services import name_suggestion_service
+
+    return [
+        [InlineKeyboardButton(label, callback_data=data) for label, data in row]
+        for row in name_suggestion_service.build_name_keyboard(suggestions)
+    ]
+
+
+async def handle_name_suggestion_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    """Apply a suggested machine name, or fall back to typing one.
+
+    Registered in both ``EDIT_FIELD`` and ``EDIT_PICK``: the prompt is shown from
+    both states, and a callback with no handler in the current state is dropped
+    by Telegram silently (200 OK, nothing happens, nothing logged).
+    """
+    from bot.services import name_suggestion_service
+
+    query = update.callback_query
+    await query.answer()
+
+    kind, index = name_suggestion_service.parse_name_target(query.data or "")
+
+    if kind == "new":
+        await query.edit_message_text(
+            "✏️ <b>Nhập tên thiết bị</b>\n\nGửi tin nhắn chứa tên máy.",
+            parse_mode="HTML",
+        )
+        return EDIT_FIELD
+
+    suggestion = name_suggestion_service.resolve_suggestion(
+        context.user_data.get(NAME_SUGGESTIONS_KEY), index
+    )
+    if suggestion is None:
+        # Stale button (the list was rebuilt) — re-ask instead of crashing.
+        logging.info(f"[NAME_SUGGEST] Ignoring stale callback: {query.data!r}")
+        await query.edit_message_text(
+            "⚠️ Danh sách gợi ý đã cũ. Vui lòng nhập tên máy bằng tay.",
+            parse_mode="HTML",
+        )
+        return EDIT_FIELD
+
+    name = suggestion["name"]
+    kv = context.user_data.setdefault("kv", {})
+    kv["machine_name"] = name
+    context.user_data["kv"] = kv
+    _mark_edited(context, "machine_name")
+
+    note = f"✔️ Đã chọn tên: <code>{html.escape(name)}</code>"
+    await query.edit_message_text(note, parse_mode="HTML")
+
+    # Return to wherever the operator came from: the menu if they jumped here
+    # from it, otherwise the next field in the sequential loop.
+    if context.user_data.get("picker_index") is not None:
+        return await _back_to_picker(context, query.message.chat_id, note)
+
+    context.user_data["field_index"] = context.user_data.get("field_index", 0) + 1
+    return await _ask_next_field(context, query.message.chat_id)
+
+
 async def _ask_next_field(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
     idx = context.user_data["field_index"]
     kv  = context.user_data["kv"]
@@ -2416,12 +2603,27 @@ async def _ask_next_field(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
         ]]
         if picker_allowed:
             keyboard += _picker_shortcut_row()
+
+        # Machine name: offer the names already in the sheet. Two machines of
+        # the same model are entered back to back, and the second one usually
+        # has no plate left — retyping a long Vietnamese name on a phone is
+        # slow and invites a typo that splits one machine type into two.
+        suggestions = []
+        if key == "machine_name":
+            suggestions = await _load_name_suggestions(context)
+            if suggestions:
+                keyboard = _name_suggestion_rows(suggestions) + keyboard
+
         await context.bot.send_message(
             chat_id=chat_id,
             text=(
                 f"📝 <b>({progress}) {label}</b>\n\n"
                 f"Hiện tại: <code>{html.escape(current)}</code>\n\n"
-                "Nhập giá trị mới, hoặc bấm nút để giữ nguyên:"
+                + (
+                    "Bấm một tên có sẵn bên dưới, hoặc nhập tên mới:"
+                    if suggestions
+                    else "Nhập giá trị mới, hoặc bấm nút để giữ nguyên:"
+                )
             ),
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode="HTML",
@@ -2600,9 +2802,21 @@ async def _prompt_field(
         )
         markup = InlineKeyboardMarkup(keyboard)
     else:
-        markup = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("↩️ Quay lại danh sách", callback_data=CB_PICK_DONE)]]
+        rows = []
+        # Machine name: offer the names already in the sheet, so a second
+        # machine of the same model is one tap instead of a retyped name.
+        if key == "machine_name":
+            suggestions = await _load_name_suggestions(context)
+            if suggestions:
+                rows += _name_suggestion_rows(suggestions)
+                text = (
+                    f"📝 <b>{label}</b>\n\nHiện tại: <code>{current}</code>\n\n"
+                    "Bấm một tên có sẵn bên dưới, hoặc nhập tên mới:"
+                )
+        rows.append(
+            [InlineKeyboardButton("↩️ Quay lại danh sách", callback_data=CB_PICK_DONE)]
         )
+        markup = InlineKeyboardMarkup(rows)
 
     if edit_message is not None:
         await edit_message(text=text, reply_markup=markup, parse_mode="HTML")
@@ -4024,6 +4238,9 @@ conv_handler = ConversationHandler(
             CallbackQueryHandler(handle_edit_keep_callback, pattern="^edit:keep"),
             CallbackQueryHandler(handle_edit_skip_callback, pattern="^edit:skip"),
             CallbackQueryHandler(handle_pick_callback,      pattern=f"^{CB_PICK_PREFIX}"),
+            # Name suggestions are shown from this state too (see
+            # `_ask_next_field`); without this line the buttons are dropped.
+            CallbackQueryHandler(handle_name_suggestion_callback, pattern="^name:"),
         ],
         # Field menu: jump straight to one field, or finish / restart.
         EDIT_PICK: [
@@ -4033,6 +4250,8 @@ conv_handler = ConversationHandler(
             # "📝 Nhập / sửa ghi chú" button matched no handler and Telegram
             # silently dropped it — nothing happened and nothing was logged.
             CallbackQueryHandler(handle_note_callback, pattern="^note:"),
+            # Same reasoning for the machine-name suggestions.
+            CallbackQueryHandler(handle_name_suggestion_callback, pattern="^name:"),
             MessageHandler(filters.TEXT & ~filters.COMMAND, handle_field_input),
         ],
         CONFIRM_SAVE: [
@@ -4322,6 +4541,7 @@ BOT_COMMANDS = [
     ("list",    "Danh sách thiết bị theo xưởng"),
     ("x",       "Cấu hình xưởng / vị trí mặc định"),
     ("qr",      "Xuất QR cho một mã MMTB"),
+    ("qrrefresh", "Tạo lại QR trong cột QRCODE (1 máy hoặc toàn bộ)"),
     ("hdsd",    "Hướng dẫn sử dụng"),
     ("cancel",  "Huỷ thao tác đang làm"),
     ("help",    "Trợ giúp"),
@@ -4381,6 +4601,9 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("help",   help_cmd))
     app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(CommandHandler("qr",     qr_cmd))
+    # Rebuild the QRCODE cell (column H) from the row's current data — the only
+    # way to refresh a row that was edited directly in Google Sheets.
+    app.add_handler(CommandHandler(["qrrefresh", "taoqrcode", "refreshqr"], qrrefresh_cmd))
     app.add_handler(CommandHandler("the",    qr_cmd))
 
     # ── Guide + equipment list ────────────────────────────────────────────────
