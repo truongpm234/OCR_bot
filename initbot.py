@@ -48,7 +48,6 @@ import unicodedata
 import re
 import html
 from app.utils.validators import (
-    generate_mmtb_code,
     is_blank_mmtb,
     validate_mmtb,
 )
@@ -236,6 +235,18 @@ CB_PICK_RESTART    = _picker.CB_PICK_RESTART
 # OCR validation warning flow
 CB_MMTB_FORCE_SAVE = "mmtb_warn:force_save"
 CB_MMTB_EDIT       = "mmtb_warn:edit"
+#: "Leave it blank" — writes :data:`NO_CODE_PLACEHOLDER` instead of a code.
+CB_MMTB_BLANK      = "mmtb_warn:blank"
+
+#: What column B holds when a machine genuinely has no asset plate.
+#:
+#: A machine with no tag is a normal case on the shop floor, and the operator
+#: must be able to say so in one tap instead of being forced to invent a code.
+#: The phrase is already the sheet's own convention: ``bot.services.text_utils``
+#: lists it in ``DEDUP_EXEMPT``, so several untagged machines can coexist without
+#: tripping the duplicate check, and ``build_qr_lookup_url`` refuses to build a
+#: deep link for it (there is nothing to look up).
+NO_CODE_PLACEHOLDER = "CHƯA CÓ MÃ"
 # Duplication validation flow
 CB_DUP_FORCE_SAVE  = "dup_warn:force_save"
 CB_DUP_CANCEL      = "dup_warn:cancel"
@@ -1126,10 +1137,10 @@ GUIDE_SECTIONS: dict = {
         "• Gửi <code>-</code> để bỏ qua một trường.\n"
         "• Bấm <b>📋 Chọn field khác để sửa</b> để nhảy thẳng tới trường cần nhập, "
         "không phải đi qua hết.\n\n"
-        "💡 Máy <b>chưa có tem</b>? Cứ bỏ qua Mã MMTB — bot tự tạo mã tạm "
-        "<code>NG</code> + ngày giờ (ví dụ <code>NG021226013657</code>). "
-        "Nhờ vậy dòng không bị trống và vẫn sửa lại được bằng "
-        "<code>/sua</code> sau này.\n\n"
+        f"💡 Máy <b>chưa có tem</b>? Bấm <b>⛔ Máy không có tem</b> — bot lưu "
+        f"là <code>{NO_CODE_PLACEHOLDER}</code>. Nhiều máy cùng chưa có mã vẫn "
+        f"lưu được (không bị coi là trùng). Khi tìm lại tem, dùng "
+        f"<code>/sua</code> để điền mã thật.\n\n"
         "Lưu xong có thể chạy <code>/n</code> tiếp để nhập máy kế tiếp."
     ),
     "SUA": (
@@ -2231,44 +2242,6 @@ class _AnonymousUser:
     id = 0
 
 
-#: Process-wide record of generated codes, keyed by Telegram user id.
-#:
-#: Deliberately *not* stored in ``context.user_data``: every save ends with
-#: ``context.user_data.clear()``, so a set kept there was wiped between saves and
-#: two machines added back-to-back in the same second still collided.
-_ISSUED_MMTB_CODES: dict = {}
-
-
-def _unique_mmtb_code(context: ContextTypes.DEFAULT_TYPE) -> str:
-    """Mint a ``NG<ddmmyyHHMMSS>`` code that was not handed out already.
-
-    Two machines entered in the same second would otherwise share a placeholder
-    and look like one duplicated row in the sheet. The suffix ``-2``, ``-3``… is
-    appended only on collision, so a normal save keeps the plain timestamp.
-    """
-    base = generate_mmtb_code()
-
-    user = getattr(context, "_mmtb_user_id", None)
-    if user is None:
-        user = (context.user_data or {}).get("_mmtb_user_id", "anon")
-    issued = _ISSUED_MMTB_CODES.setdefault(user, set())
-
-    # Plus whatever the caller pre-loaded, so a real sheet read can seed this.
-    existing_codes = context.user_data.get("existing_mmtb_codes") or set()
-
-    code = base
-    suffix = 1
-    while code in issued or code in existing_codes:
-        suffix += 1
-        code = f"{base}-{suffix}"
-
-    if suffix > 1:
-        logging.info(f"[MMTB_VALIDATION] Same-second collision on '{base}' → '{code}'")
-
-    issued.add(code)
-    return code
-
-
 async def _do_mmtb_validation_check(query, context, source: str) -> Optional[int]:
     """
     Checks if Mã MMTB is valid.
@@ -2284,15 +2257,15 @@ async def _do_mmtb_validation_check(query, context, source: str) -> Optional[int
 
     # A machine with no asset plate is a normal case on the shop floor (the
     # plate is missing or unreadable). Instead of blocking the save with a
-    # warning, mint a date-time code so the row is unique and traceable:
-    # NG + ddmmss... (see `generate_mmtb_code`). The operator can still edit it.
+    # warning, write the sheet's own "no code" phrase so the row is still
+    # saved and still findable. The operator can fill the real code in later
+    # with /sua once the plate is found.
     if is_blank_mmtb(mmtb):
-        generated = _unique_mmtb_code(context)
-        kv["Mã MMTB"] = generated
+        kv["Mã MMTB"] = NO_CODE_PLACEHOLDER
         _mark_edited(context, "Mã MMTB")
         context.user_data["kv"] = kv
         logging.info(
-            f"[MMTB_VALIDATION] Blank code — generated '{generated}' "
+            f"[MMTB_VALIDATION] Blank code — saved as '{NO_CODE_PLACEHOLDER}' "
             f"source={source} user_id={query.from_user.id}"
         )
         return None
@@ -2313,12 +2286,20 @@ async def _do_mmtb_validation_check(query, context, source: str) -> Optional[int
         f"Định dạng mong đợi: <code>B########</code> (Ví dụ: <code>B22400711</code>)\n\n"
         f"Bạn muốn làm gì?"
     )
-    
+
+    # Three ways out, because the three situations are genuinely different:
+    # the OCR misread a real plate (fix it), the plate is there but unreadable
+    # (keep what was read), or the machine has no plate at all (leave it blank).
     keyboard = [
         [
             InlineKeyboardButton("✏️ Sửa mã MMTB", callback_data=CB_MMTB_EDIT),
             InlineKeyboardButton("⏭️ Vẫn lưu", callback_data=CB_MMTB_FORCE_SAVE),
-        ]
+        ],
+        [
+            InlineKeyboardButton(
+                f"⛔ Để trống ({NO_CODE_PLACEHOLDER})", callback_data=CB_MMTB_BLANK
+            ),
+        ],
     ]
     
     await query.edit_message_text(
@@ -2345,6 +2326,24 @@ async def handle_mmtb_warn_callback(update: Update, context: ContextTypes.DEFAUL
         )
         return await _run_duplication_check_and_save(query, context, source)
         
+    elif data == CB_MMTB_BLANK:
+        # The machine has no plate at all. Write the sheet's own "no code"
+        # phrase and carry on saving — the operator should not have to invent
+        # a code for a machine that simply has none.
+        kv = context.user_data.setdefault("kv", {})
+        kv["Mã MMTB"] = NO_CODE_PLACEHOLDER
+        context.user_data["kv"] = kv
+        _mark_edited(context, "Mã MMTB")
+        logging.info(
+            f"[MMTB_VALIDATION] User chose blank → '{NO_CODE_PLACEHOLDER}' "
+            f"— source={source} user_id={query.from_user.id}"
+        )
+        await query.edit_message_text(
+            f"⛔ Đã chọn để trống — sẽ lưu là <code>{NO_CODE_PLACEHOLDER}</code>.",
+            parse_mode="HTML",
+        )
+        return await _run_duplication_check_and_save(query, context, source)
+
     elif data == CB_MMTB_EDIT:
         context.user_data["field_index"] = 1
         context.user_data["mmtb_single_edit"] = True
@@ -2613,6 +2612,19 @@ async def _ask_next_field(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
             suggestions = await _load_name_suggestions(context)
             if suggestions:
                 keyboard = _name_suggestion_rows(suggestions) + keyboard
+
+        # Mã MMTB: offer "no plate" up front. Without it the operator has to
+        # type something invalid (or skip) just to reach the warning screen
+        # that offers the same choice.
+        if key == "Mã MMTB" and context.user_data.get("is_manual_add"):
+            keyboard = [
+                [
+                    InlineKeyboardButton(
+                        f"⛔ Máy không có tem ({NO_CODE_PLACEHOLDER})",
+                        callback_data=CB_MMTB_BLANK,
+                    )
+                ]
+            ] + keyboard
 
         await context.bot.send_message(
             chat_id=chat_id,
@@ -2916,24 +2928,24 @@ async def handle_field_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     # Flow 1: manual-add Validation Guard
     if key == "Mã MMTB" and context.user_data.get("is_manual_add"):
-        # "-" means "leave it as is". When what is there is blank, mint a
-        # date-time code so the row can be saved at all — the old code compared
-        # `_get_kv`'s own "—" marker against the B# pattern and rejected it,
-        # leaving the operator stuck on a machine that simply has no plate.
+        # "-" means "leave it as is". When what is there is blank, the machine
+        # has no plate: write the sheet's own "no code" phrase so the row can be
+        # saved at all — the old code compared `_get_kv`'s own "—" marker
+        # against the B# pattern and rejected it, leaving the operator stuck on
+        # a machine that simply has no plate.
         target_val = (kv.get(key) or "").strip() if user_input == "-" else user_input
 
         if is_blank_mmtb(target_val):
-            generated = _unique_mmtb_code(context)
-            kv[key] = generated
+            kv[key] = NO_CODE_PLACEHOLDER
             context.user_data["kv"] = kv
             _mark_edited(context, key)
-            generated_note = (
-                f"✔️ Chưa có mã — đã tạo mã tạm: <code>{html.escape(generated)}</code>"
+            blank_note = (
+                f"⛔ Chưa có mã — sẽ lưu là <code>{NO_CODE_PLACEHOLDER}</code>"
             )
-            await update.message.reply_text(generated_note, parse_mode="HTML")
+            await update.message.reply_text(blank_note, parse_mode="HTML")
             if context.user_data.get("picker_index") is not None:
                 return await _back_to_picker(
-                    context, update.message.chat_id, generated_note
+                    context, update.message.chat_id, blank_note
                 )
             if context.user_data.get("mmtb_single_edit"):
                 context.user_data.pop("mmtb_single_edit", None)
@@ -3057,13 +3069,12 @@ async def handle_edit_keep_callback(update: Update, context: ContextTypes.DEFAUL
     # Flow 1: manual-add Validation Guard
     if key == "Mã MMTB" and context.user_data.get("is_manual_add"):
         # "Giữ nguyên" on a blank code is the same case as a machine with no
-        # plate: mint a traceable NG<date-time> code instead of blocking the save
-        # with a format warning the operator cannot act on.
+        # plate: write the sheet's own "no code" phrase instead of blocking the
+        # save with a format warning the operator cannot act on.
         if is_blank_mmtb(current):
-            generated = _unique_mmtb_code(context)
-            kv["Mã MMTB"] = generated
+            kv["Mã MMTB"] = NO_CODE_PLACEHOLDER
             _mark_edited(context, key)
-            note = f"✔️ Chưa có mã — đã tạo mã tạm: <code>{html.escape(generated)}</code>"
+            note = f"⛔ Chưa có mã — sẽ lưu là <code>{NO_CODE_PLACEHOLDER}</code>"
             await query.edit_message_text(text=note, parse_mode="HTML")
             if context.user_data.get("picker_index") is not None:
                 return await _back_to_picker(context, query.message.chat_id, note)
@@ -3131,8 +3142,11 @@ async def handle_edit_skip_callback(update: Update, context: ContextTypes.DEFAUL
     if is_manual:
         # Manual-add flow: Mã MMTB → CHƯA CÓ MÃ; other fields → blank
         if key == "Mã MMTB":
-            kv[key] = "CHƯA CÓ MÃ"
-            note = f"⏭️ Bỏ qua <b>{label}</b> → sẽ lưu là <code>CHƯA CÓ MÃ</code>"
+            kv[key] = NO_CODE_PLACEHOLDER
+            note = (
+                f"⏭️ Bỏ qua <b>{label}</b> → sẽ lưu là "
+                f"<code>{NO_CODE_PLACEHOLDER}</code>"
+            )
         else:
             kv[key] = ""
             note = f"⏭️ Đã bỏ qua <b>{label}</b>"
@@ -3241,17 +3255,14 @@ async def new_manual_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["processing_time"] = "—"
     context.user_data["field_index"]     = 0
     context.user_data["is_manual_add"]   = True
-    # Keys the generated-code registry to this operator (see `_unique_mmtb_code`).
-    context.user_data["_mmtb_user_id"]   = user_id
 
     await update.message.reply_text(
         "✍️ <b>Thêm thiết bị thủ công</b>\n\n"
         "Trả lời lần lượt 6 trường, hoặc bấm <b>📋 Chọn field khác để sửa</b> "
         "để nhảy thẳng tới trường cần nhập.\n"
         "Gửi <code>-</code> để bỏ qua một trường.\n\n"
-        "💡 Máy chưa có tem? Cứ bỏ qua <b>Mã MMTB</b> — bot tự tạo mã tạm "
-        "<code>NG</code> + ngày giờ (ví dụ <code>NG021226013657</code>) để dòng "
-        "không bị trùng.",
+        f"💡 Máy chưa có tem? Bấm <b>⛔ Máy không có tem</b> ở bước Mã MMTB — "
+        f"bot sẽ lưu là <code>{NO_CODE_PLACEHOLDER}</code>.",
         parse_mode="HTML",
     )
     await _show_field_picker(context, update.message.chat_id, note="Chọn trường để nhập:")
@@ -4241,6 +4252,9 @@ conv_handler = ConversationHandler(
             # Name suggestions are shown from this state too (see
             # `_ask_next_field`); without this line the buttons are dropped.
             CallbackQueryHandler(handle_name_suggestion_callback, pattern="^name:"),
+            # "Máy không có tem" is offered on the Mã MMTB prompt itself, which
+            # is shown from this state — not only from the warning screen.
+            CallbackQueryHandler(handle_mmtb_warn_callback, pattern=f"^{CB_MMTB_BLANK}$"),
         ],
         # Field menu: jump straight to one field, or finish / restart.
         EDIT_PICK: [
@@ -4252,6 +4266,8 @@ conv_handler = ConversationHandler(
             CallbackQueryHandler(handle_note_callback, pattern="^note:"),
             # Same reasoning for the machine-name suggestions.
             CallbackQueryHandler(handle_name_suggestion_callback, pattern="^name:"),
+            # ...and for the "no plate" button on the Mã MMTB prompt.
+            CallbackQueryHandler(handle_mmtb_warn_callback, pattern=f"^{CB_MMTB_BLANK}$"),
             MessageHandler(filters.TEXT & ~filters.COMMAND, handle_field_input),
         ],
         CONFIRM_SAVE: [
@@ -4272,7 +4288,10 @@ conv_handler = ConversationHandler(
             CallbackQueryHandler(handle_find_edit_choice, pattern="^find:"),
         ],
         MMTB_WARN: [
-            CallbackQueryHandler(handle_mmtb_warn_callback, pattern=f"^({CB_MMTB_FORCE_SAVE}|{CB_MMTB_EDIT})$"),
+            CallbackQueryHandler(
+                handle_mmtb_warn_callback,
+                pattern=f"^({CB_MMTB_FORCE_SAVE}|{CB_MMTB_EDIT}|{CB_MMTB_BLANK})$",
+            ),
         ],
         DUP_WARN: [
             CallbackQueryHandler(handle_dup_warn_callback, pattern=f"^({CB_DUP_FORCE_SAVE}|{CB_DUP_CANCEL})$"),

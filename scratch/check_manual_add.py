@@ -158,50 +158,39 @@ async def edge_cases():
     u = Update("-")
     state = await b.handle_field_input(u, ctx2)
     code = (ctx2.user_data["kv"].get("Mã MMTB") or "").strip()
-    show("E3 blank code is generated", code.startswith("NG"), repr(code))
-    show("E3 no legacy placeholder", "CHƯA" not in code.upper())
+    show("E3 blank code becomes the placeholder", code == b.NO_CODE_PLACEHOLDER, repr(code))
     show("E3 stays in the field loop", state == b.EDIT_FIELD, f"state={state}")
 
-    # E3b: two machines added back-to-back in the same second must differ.
-    # This is the real case: operator runs /n, saves, runs /n again immediately.
+    # E3b: two machines added back-to-back must both be saveable. The
+    # placeholder is a constant, so they share column B — which is fine,
+    # because the duplicate check exempts it.
     ctx2b = Ctx()
     await b.new_manual_cmd(Update("/n"), ctx2b)
     ctx2b.user_data["field_index"] = 1
     await b.handle_field_input(Update("-"), ctx2b)
     first = ctx2b.user_data["kv"]["Mã MMTB"]
 
-    # Save clears user_data, then the next /n starts a fresh record.
     ctx2b.user_data.clear()
     await b.new_manual_cmd(Update("/n"), ctx2b)
     ctx2b.user_data["field_index"] = 1
     await b.handle_field_input(Update("-"), ctx2b)
     second = ctx2b.user_data["kv"]["Mã MMTB"]
 
-    show("E3b codes differ across a save + /n", first != second, f"{first} vs {second}")
+    from bot.services.text_utils import is_dedup_exempt
 
-    # E3d: the same second must produce a suffixed code, not a duplicate.
-    from datetime import datetime
+    show("E3b both blank machines save", first == second == b.NO_CODE_PLACEHOLDER,
+         f"{first} vs {second}")
+    show("E3b placeholder is dedup-exempt", is_dedup_exempt(first))
 
-    fixed = datetime(2026, 12, 2, 1, 36, 57)
-    b.generate_mmtb_code = lambda now=None: "NG" + fixed.strftime("%d%m%y%H%M%S")
-    b._ISSUED_MMTB_CODES.clear()
-    c4 = Ctx()
-    c4.user_data["_mmtb_user_id"] = 99
-    code_a = b._unique_mmtb_code(c4)
-    code_b = b._unique_mmtb_code(c4)
-    show("E3d same-second duplicate is suffixed",
-         code_a == "NG021226013657" and code_b == "NG021226013657-2",
-         f"{code_a} / {code_b}")
-
-    # E3c: saving a blank-code machine via the save button mints one too
+    # E3c: saving a blank-code machine via the save button writes it too
     ctx2c = Ctx()
     await b.new_manual_cmd(Update("/n"), ctx2c)
     ctx2c.user_data["kv"]["machine_name"] = "MÁY KHÔNG TEM"
     captured.clear()
     await b.handle_manual_save_confirmation(CbUpdate(b.CB_MANUAL_SAVE), ctx2c)
     saved = captured.get("results")[0].key_value if captured.get("results") else {}
-    show("E3c save mints a code for a blank machine",
-         (saved.get("Mã MMTB") or "").startswith("NG"), repr(saved.get("Mã MMTB")))
+    show("E3c save writes the placeholder for a blank machine",
+         saved.get("Mã MMTB") == b.NO_CODE_PLACEHOLDER, repr(saved.get("Mã MMTB")))
 
     # E4: an invalid code must still warn, not be silently accepted
     ctx3 = Ctx()

@@ -104,8 +104,6 @@ def captured(monkeypatch):
 
     monkeypatch.setattr(initbot.sheet_service, "append_results", fake_append)
     monkeypatch.setattr(initbot, "_send_equipment_qr", no_qr)
-    # Generated codes are process-wide; start every test from a clean slate.
-    monkeypatch.setattr(initbot, "_ISSUED_MMTB_CODES", {})
     return box
 
 
@@ -123,14 +121,14 @@ async def test_slash_n_starts_a_manual_record(captured):
 
 
 @pytest.mark.asyncio
-async def test_prompt_no_longer_promises_a_removed_placeholder(captured):
-    """The intro text used to advertise `CHƯA CÓ MÃ`, which no longer exists."""
+async def test_prompt_advertises_the_no_plate_option(captured):
+    """The intro must tell the operator how to save a machine with no plate."""
     update = _Update("/n")
     await initbot.new_manual_cmd(update, _Context())
 
     intro = update.message.sent[0]
-    assert "CHƯA CÓ MÃ" not in intro.upper()
-    assert "NG" in intro
+    assert "không có tem" in intro.lower()
+    assert initbot.NO_CODE_PLACEHOLDER in intro
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -152,8 +150,8 @@ async def test_fields_are_collected_in_order(captured):
 
 
 @pytest.mark.asyncio
-async def test_blank_code_is_generated_not_left_empty(captured):
-    """Slot 1 is Mã MMTB; sending "-" must mint a code rather than store ""."""
+async def test_blank_code_is_saved_as_the_no_code_placeholder(captured):
+    """Slot 1 is Mã MMTB; sending "-" must store the placeholder, not ""."""
     context = _Context()
     await initbot.new_manual_cmd(_Update("/n"), context)
 
@@ -161,7 +159,7 @@ async def test_blank_code_is_generated_not_left_empty(captured):
     state = await initbot.handle_field_input(_Update("-"), context)
 
     code = context.user_data["kv"].get("Mã MMTB", "")
-    assert code.startswith("NG"), code
+    assert code == initbot.NO_CODE_PLACEHOLDER, code
     assert state == initbot.EDIT_FIELD
 
 
@@ -204,7 +202,7 @@ async def test_save_writes_all_columns(captured):
 
 
 @pytest.mark.asyncio
-async def test_save_mints_a_code_for_a_blank_machine(captured):
+async def test_save_writes_the_placeholder_for_a_blank_machine(captured):
     """Regression: a blank code used to reach the sheet as an empty column B."""
     context = _Context()
     await initbot.new_manual_cmd(_Update("/n"), context)
@@ -214,24 +212,61 @@ async def test_save_mints_a_code_for_a_blank_machine(captured):
         _CallbackUpdate(initbot.CB_MANUAL_SAVE), context)
 
     row = extract_row_data(captured["results"][0].key_value)
-    assert row[1].startswith("NG"), row
+    assert row[1] == initbot.NO_CODE_PLACEHOLDER, row
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Generated codes must be unique even within the same second
+# "Để trống" — the explicit no-plate choice
 # ─────────────────────────────────────────────────────────────────────────────
 @pytest.mark.asyncio
-async def test_same_second_codes_do_not_collide(captured, monkeypatch):
-    monkeypatch.setattr(initbot, "generate_mmtb_code", lambda now=None: "NG021226013657")
+async def test_blank_button_writes_the_placeholder_and_saves(captured):
+    """The warning screen's "Để trống" must save, not bounce back to editing."""
+    context = _Context()
+    await initbot.new_manual_cmd(_Update("/n"), context)
+    context.user_data["kv"] = {"machine_name": "MÁY KHÔNG TEM", "Mã MMTB": "B2240"}
+    context.user_data["mmtb_warn_source"] = "TELEGRAM_MANUAL"
+
+    await initbot.handle_mmtb_warn_callback(
+        _CallbackUpdate(initbot.CB_MMTB_BLANK), context)
+
+    # The save clears user_data, so the outcome is read from what was written.
+    row = extract_row_data(captured["results"][0].key_value)
+    assert row[1] == initbot.NO_CODE_PLACEHOLDER, row
+
+
+@pytest.mark.asyncio
+async def test_blank_button_marks_the_column_as_edited(captured, monkeypatch):
+    """Without this the in-place writer would skip column B entirely."""
+    seen = {}
+
+    async def _capture(query, context, source, force_dup=False):
+        seen["edited"] = set(context.user_data.get(initbot.EDITED_KEYS) or set())
+
+    monkeypatch.setattr(initbot, "_run_duplication_check_and_save", _capture)
 
     context = _Context()
-    context.user_data["_mmtb_user_id"] = 1
+    await initbot.new_manual_cmd(_Update("/n"), context)
+    context.user_data["kv"] = {"machine_name": "MÁY KHÔNG TEM", "Mã MMTB": "B2240"}
+    context.user_data["mmtb_warn_source"] = "TELEGRAM_MANUAL"
 
-    first = initbot._unique_mmtb_code(context)
-    second = initbot._unique_mmtb_code(context)
+    await initbot.handle_mmtb_warn_callback(
+        _CallbackUpdate(initbot.CB_MMTB_BLANK), context)
 
-    assert first == "NG021226013657"
-    assert second == "NG021226013657-2"
+    assert "Mã MMTB" in seen["edited"]
+
+
+def test_placeholder_is_dedup_exempt():
+    """Several untagged machines must be able to coexist in the sheet."""
+    from bot.services.text_utils import is_dedup_exempt
+
+    assert is_dedup_exempt(initbot.NO_CODE_PLACEHOLDER)
+
+
+def test_placeholder_gets_no_qr_deep_link():
+    """There is nothing to look up, so column H must stay empty."""
+    from app.helpers import build_qr_lookup_url
+
+    assert build_qr_lookup_url(initbot.NO_CODE_PLACEHOLDER) == ""
 
 
 @pytest.mark.asyncio
@@ -274,19 +309,23 @@ async def test_bot_menu_failure_does_not_break_startup(captured):
 
 
 @pytest.mark.asyncio
-async def test_registry_survives_user_data_clear(captured, monkeypatch):
-    """Regression: the registry lived in user_data, so a save wiped it."""
-    monkeypatch.setattr(initbot, "generate_mmtb_code", lambda now=None: "NG021226013657")
+async def test_placeholder_survives_user_data_clear(captured):
+    """The placeholder is a constant, so a save cannot wipe it.
 
+    The previous design minted a code into ``user_data``, which every save
+    clears — two machines added back to back could end up sharing one. A fixed
+    phrase has no such state to lose.
+    """
     context = _Context()
-    context.user_data["_mmtb_user_id"] = 1
+    await initbot.new_manual_cmd(_Update("/n"), context)
+    context.user_data["kv"] = {"machine_name": "MÁY KHÔNG TEM"}
 
-    first = initbot._unique_mmtb_code(context)
-    context.user_data.clear()          # what every save does
-    context.user_data["_mmtb_user_id"] = 1
-    second = initbot._unique_mmtb_code(context)
+    await initbot.handle_manual_save_confirmation(
+        _CallbackUpdate(initbot.CB_MANUAL_SAVE), context)
 
-    assert first != second, f"{first} was reused after user_data.clear()"
+    assert context.user_data == {} or "kv" not in context.user_data
+    row = extract_row_data(captured["results"][0].key_value)
+    assert row[1] == initbot.NO_CODE_PLACEHOLDER
 
 
 

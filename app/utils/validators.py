@@ -1,6 +1,5 @@
 import re
 import logging
-from datetime import datetime
 
 logger = logging.getLogger("ocr-api")
 
@@ -33,17 +32,8 @@ def is_blank_mmtb(code: str) -> bool:
     return str(code).strip().lower() in _EMPTY_MARKERS
 
 
-def generate_mmtb_code(now: datetime | None = None) -> str:
-    """Build a unique, self-describing placeholder asset number.
-
-    Shape: ``NG`` + ``ddmmyyHHMMSS`` (12 date/time digits), e.g.
-    ``NG021226013657`` — day, month, year, hour, minute, second of capture.
-
-    The ``NG`` prefix (Ngày giờ) is deliberate: it can never collide with a real
-    ``B########`` code, so a machine saved without a plate is obvious in the
-    sheet, and re-running the save at a later second yields a different code
-    instead of overwriting the previous row. Callers that need extra safety
-    against a same-second collision append a counter (see ``initbot``).
-    """
-    moment = now or datetime.now()
-    return "NG" + moment.strftime("%d%m%y%H%M%S")
+# NOTE: there is deliberately no ``generate_mmtb_code`` any more. A machine with
+# no plate used to be given a synthetic ``NG<ddmmyyHHMMSS>`` code, which looked
+# like a real asset number in the sheet and had to be cleaned up by hand later.
+# The bot now writes the literal ``CHƯA CÓ MÃ`` instead (see
+# ``initbot.NO_CODE_PLACEHOLDER``), which the duplicate check already exempts.

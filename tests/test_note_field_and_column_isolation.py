@@ -457,27 +457,11 @@ def test_blank_mmtb_is_recognised(blank):
     assert is_blank_mmtb(blank) is True
 
 
-def test_generated_mmtb_encodes_the_date_and_time():
-    from datetime import datetime
+def test_no_synthetic_code_generator_remains():
+    """A machine with no plate must not be given an invented asset number."""
+    import app.utils.validators as validators
 
-    from app.utils.validators import generate_mmtb_code
-
-    code = generate_mmtb_code(datetime(2026, 12, 2, 1, 36, 57))
-
-    assert code == "NG021226013657"
-    # It can never be mistaken for a real B######## plate.
-    assert not code.startswith("B")
-
-
-def test_generated_codes_differ_between_seconds():
-    from datetime import datetime
-
-    from app.utils.validators import generate_mmtb_code
-
-    first = generate_mmtb_code(datetime(2026, 12, 2, 1, 36, 57))
-    second = generate_mmtb_code(datetime(2026, 12, 2, 1, 36, 58))
-
-    assert first != second
+    assert not hasattr(validators, "generate_mmtb_code")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
