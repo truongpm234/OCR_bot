@@ -21,6 +21,7 @@ from telegram.ext import (
 
 from bot.services.sheet_service import SheetService
 from bot.services.duplicate_service import DuplicateService
+from bot.services import equipment_list_service as _list_service
 from bot.services import label_service, qr_service
 from bot.ui import field_picker as _picker
 from app import helpers
@@ -134,11 +135,21 @@ class BotState(str, Enum):
 # Persistent ReplyKeyboard definitions
 # (Pattern from testmenu.py)
 # ─────────────────────────────────────────────
+#: The two OCR modes stay on the top row (they are the daily action); the list
+#: and the guide sit below them so a new operator can find them without knowing
+#: any command.
 MAIN_MENU_KEYBOARD = ReplyKeyboardMarkup(
-    [["📷 Đọc 1 hình", "📚 Đọc nhiều hình"]],
+    [
+        ["📷 Đọc 1 hình", "📚 Đọc nhiều hình"],
+        ["📋 Danh sách thiết bị", "📖 Hướng dẫn"],
+    ],
     resize_keyboard=True,
     is_persistent=True,
 )
+
+#: Text button → the same handler as the command it mirrors.
+MENU_TEXT_LIST = "📋 Danh sách thiết bị"
+MENU_TEXT_GUIDE = "📖 Hướng dẫn"
 
 MULTI_IMAGE_KEYBOARD = ReplyKeyboardMarkup(
     [["↩️ Trở về", "▶️ Tiến hành đọc"]],
@@ -1002,6 +1013,298 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ─────────────────────────────────────────────
+# /hdsd — hướng dẫn theo từng nhóm chức năng
+# ─────────────────────────────────────────────
+#: One section per topic, so the guide is a tap away instead of one huge wall
+#: of text that no one reads on a phone. ``detail`` is rendered on demand.
+GUIDE_SECTIONS: dict = {
+    "OCR": (
+        "📷 Đọc & lưu thiết bị",
+        "<b>📷 Đọc 1 hình</b> — gửi ảnh nhãn máy → chọn engine OCR → kiểm tra "
+        "kết quả → xác nhận. Bot lưu vào Google Sheets và gửi kèm <b>thẻ in</b> "
+        "+ <b>mã QR</b>.\n\n"
+        "<b>📚 Đọc nhiều hình</b> — gom nhiều ảnh rồi đọc một lượt.\n\n"
+        "Trong bước kiểm tra bạn có thể bấm <b>📋 Chọn field khác để sửa</b> để "
+        "nhảy thẳng tới đúng trường cần sửa, không phải đi qua hết các trường.\n\n"
+        "<b>Ghi chú (cột NOTE)</b> có 3 nút chọn nhanh:\n"
+        "• ⛔ Không mã\n• ⏸️ Dừng chờ kế hoạch\n• 🔁 Kiểm tra lại\n"
+        "hoặc bấm <b>📝 Nhập ghi chú khác</b> để tự viết."
+    ),
+    "SUA": (
+        "✏️ Sửa một thiết bị đã có",
+        "<code>/sua &lt;Mã MMTB&gt;</code> — mở đúng dòng trong Sheets và sửa "
+        "tại chỗ.\n"
+        "Ví dụ: <code>/sua B22401844</code>\n\n"
+        "<code>/f &lt;Mã MMTB&gt;</code> — lệnh cũ, chức năng y hệt.\n\n"
+        "Bot chỉ ghi <b>đúng những cột bạn đã sửa</b>, nên sửa <i>Vị trí</i> "
+        "không làm thay đổi <i>TÊN MMTB</i>, và sửa trường khác không xoá ghi chú.\n\n"
+        "Mẹo: quét mã QR trên máy rồi bấm <b>✏️ Sửa thiết bị này</b> cũng mở "
+        "được luồng này."
+    ),
+    "LIST": (
+        "📋 Xem danh sách thiết bị",
+        "<code>/list</code> — tổng quan số lượng theo từng xưởng.\n"
+        "<code>/list &lt;xưởng&gt;</code> — chi tiết máy của một xưởng.\n"
+        "Ví dụ: <code>/list AH2</code>\n\n"
+        "Danh sách hiện <b>tên máy, mã MMTB, vị trí và trạng thái</b>. Xưởng "
+        "nhiều máy sẽ được chia trang, bấm ‹ › để xem tiếp.\n\n"
+        "Chọn xưởng bằng nút bên dưới cũng được — bot tự dò các xưởng đang có "
+        "trong Sheets, không cần gõ tay."
+    ),
+    "THE": (
+        "🖨️ In thẻ & mã QR",
+        "<code>/the &lt;Mã MMTB&gt;</code> — in lại thẻ cho một máy.\n"
+        "<code>/qr &lt;Mã MMTB&gt;</code> — lệnh cũ, chức năng y hệt.\n\n"
+        "Thẻ gồm 6 trường + ngày kiểm tra + QR <b>3×3 cm</b>. In ở khổ "
+        "<b>100%</b> (300 DPI) thì mã QR mới quét được.\n\n"
+        "📷 Dòng 1 của QR chứa toàn bộ thông tin máy → quét bằng camera "
+        "thường là thấy ngay, <b>không cần mạng</b>.\n"
+        "🔗 Dòng 2 là link mở bot để tra cứu dữ liệu <b>mới nhất</b> trên Sheets."
+    ),
+    "CFG": (
+        "⚙️ Cấu hình xưởng & vị trí",
+        "<code>/x</code> — màn hình chọn <b>Xưởng / Tổ / Vị trí</b> mặc định.\n"
+        "<code>/l &lt;vị_trí&gt;</code> — đổi nhanh vị trí cột.\n"
+        "Ví dụ: <code>/l B6-7</code>\n\n"
+        "Cấu hình này được điền sẵn mỗi khi OCR, đỡ phải nhập lại nhiều lần.\n\n"
+        "<code>/start</code> — xem lại cấu hình hiện tại\n"
+        "<code>/cancel</code> — huỷ thao tác đang dở"
+    ),
+}
+
+
+def _guide_keyboard(active: str = "") -> InlineKeyboardMarkup:
+    """Buttons for every guide section, marking the one currently open."""
+    rows = []
+    for key, (title, _detail) in GUIDE_SECTIONS.items():
+        label = f"• {title}" if key == active else title
+        rows.append([InlineKeyboardButton(label, callback_data=f"guide:{key}")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def hdsd_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """`/hdsd` (alias `/huongdan`) — the full operator guide, one topic per tap."""
+    engine_hint = "Paddle hoặc Gemini" if PADDLE_ENABLED else "Gemini"
+    text = (
+        "📖 <b>Hướng dẫn sử dụng Equipment OCR Bot</b>\n\n"
+        "Bot đọc nhãn máy, lưu vào Google Sheets và in thẻ có mã QR.\n"
+        f"Engine OCR đang bật: <b>{engine_hint}</b>\n\n"
+        "👇 Chọn nhóm chức năng bên dưới để xem chi tiết.\n\n"
+        "<b>Toàn bộ lệnh:</b>\n"
+        "/hdsd          — Hướng dẫn này\n"
+        "/list [xưởng]  — Danh sách thiết bị theo xưởng\n"
+        "/sua &lt;mã&gt;     — Sửa một thiết bị\n"
+        "/the &lt;mã&gt;     — In lại thẻ / mã QR\n"
+        "/x             — Cấu hình xưởng & vị trí\n"
+        "/l &lt;vị_trí&gt;   — Đổi nhanh vị trí cột\n"
+        "/n             — Thêm thiết bị thủ công\n"
+        "/cancel        — Huỷ thao tác hiện tại"
+    )
+    await update.message.reply_text(
+        text, reply_markup=_guide_keyboard(), parse_mode="HTML"
+    )
+    return ConversationHandler.END
+
+
+async def handle_menu_list_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """The 📋 button in the bottom keyboard behaves like ``/list``.
+
+    The reply keyboard sends plain text, not a command, so it needs its own
+    entry point. ``context.args`` is empty here (that is populated for commands
+    only), so this always shows the workshop overview.
+    """
+    context.args = []
+    return await list_cmd(update, context)
+
+
+async def handle_menu_guide_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """The 📖 button in the bottom keyboard behaves like ``/hdsd``."""
+    return await hdsd_cmd(update, context)
+
+
+async def handle_guide_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show one guide section in place, keeping the topic buttons reachable."""
+    query = update.callback_query
+    await query.answer()
+
+    key = (query.data or "").partition(":")[2]
+    section = GUIDE_SECTIONS.get(key)
+
+    if section is None:
+        # Section list changed under an old button: reopen the index rather than
+        # leaving the operator with a dead message.
+        await query.edit_message_text(
+            "📖 Chọn nhóm chức năng muốn xem:",
+            reply_markup=_guide_keyboard(),
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    title, detail = section
+    await query.edit_message_text(
+        f"📖 <b>{title}</b>\n\n{detail}",
+        reply_markup=_guide_keyboard(active=key),
+        parse_mode="HTML",
+    )
+    return ConversationHandler.END
+
+
+# ─────────────────────────────────────────────
+# /list — danh sách thiết bị theo xưởng
+# ─────────────────────────────────────────────
+#: Machines shown per page. Kept low so the message stays far below Telegram's
+#: 4096-character ceiling even with long Vietnamese machine names.
+LIST_PER_PAGE = 15
+
+
+def _list_workshop_keyboard(
+    workshops: list, *, page: int = 0, total_pages: int = 1, active: str = ""
+) -> InlineKeyboardMarkup:
+    """Workshop shortcuts (two per row) plus pagination when it is needed."""
+    rows = []
+    for i in range(0, len(workshops), 2):
+        pair = workshops[i:i + 2]
+        rows.append(
+            [InlineKeyboardButton(f"🏭 {name}", callback_data=f"list:{name[:40]}") for name in pair]
+        )
+
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(
+                InlineKeyboardButton("‹ Trang trước", callback_data=f"listpage:{active}:{page - 1}")
+            )
+        nav.append(InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="list:noop"))
+        if page < total_pages - 1:
+            nav.append(
+                InlineKeyboardButton("Trang sau ›", callback_data=f"listpage:{active}:{page + 1}")
+            )
+        rows.append(nav)
+
+    rows.append([InlineKeyboardButton("🔄 Xem tất cả xưởng", callback_data="list:__all__")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """`/list [xưởng]` — equipment on the sheet, grouped by workshop."""
+    workshop = " ".join(context.args).strip() if context.args else ""
+
+    try:
+        records = await sheet_service.list_equipment()
+    except Exception as exc:
+        logging.exception("[LIST] Could not read the sheet")
+        await update.message.reply_text(
+            "⚠️ Không đọc được Google Sheets.\n\n"
+            f"<code>{html.escape(str(exc))}</code>",
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    all_workshops = _list_service.workshop_names(records)
+
+    if not workshop:
+        await update.message.reply_text(
+            _list_service.format_all_workshops(records),
+            reply_markup=_list_workshop_keyboard(all_workshops),
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    selected = _list_service.filter_by_workshop(records, workshop)
+
+    if not selected:
+        hint = ", ".join(all_workshops[:10]) or "(chưa có xưởng nào)"
+        await update.message.reply_text(
+            f"🔍 Không tìm thấy thiết bị nào ở xưởng "
+            f"<b>{html.escape(workshop)}</b>.\n\n"
+            f"Các xưởng đang có: {html.escape(hint)}",
+            reply_markup=_list_workshop_keyboard(all_workshops),
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    # Use the sheet's own spelling for the heading, so "ah2" prints "AH2".
+    label = workshop
+    for name in all_workshops:
+        if _normalize(name) == _normalize(workshop) or _normalize(workshop) in _normalize(name):
+            label = name
+            break
+
+    text, page, total_pages = _list_service.format_workshop_list(
+        label, selected, per_page=LIST_PER_PAGE
+    )
+    await update.message.reply_text(
+        text,
+        reply_markup=_list_workshop_keyboard(
+            all_workshops, page=page, total_pages=total_pages, active=label
+        ),
+        parse_mode="HTML",
+    )
+    return ConversationHandler.END
+
+
+async def handle_list_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Workshop buttons and pagination on a /list message."""
+    query = update.callback_query
+    await query.answer()
+
+    data = query.data or ""
+
+    if data == "list:noop":
+        return ConversationHandler.END
+
+    try:
+        records = await sheet_service.list_equipment()
+    except Exception as exc:
+        logging.exception("[LIST] Could not read the sheet")
+        await query.edit_message_text(
+            "⚠️ Không đọc được Google Sheets.\n\n"
+            f"<code>{html.escape(str(exc))}</code>",
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    all_workshops = _list_service.workshop_names(records)
+
+    if data == "list:__all__":
+        await query.edit_message_text(
+            _list_service.format_all_workshops(records),
+            reply_markup=_list_workshop_keyboard(all_workshops),
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    if data.startswith("listpage:"):
+        # listpage:<workshop>:<page> — a workshop may itself contain ':',
+        # so split the page number from the right.
+        _, payload = data.split(":", 1)
+        workshop, _, page_raw = payload.rpartition(":")
+        try:
+            page = int(page_raw)
+        except ValueError:
+            page = 0
+    else:
+        workshop = data.partition(":")[2]
+        page = 0
+
+    selected = _list_service.filter_by_workshop(records, workshop)
+    total_pages = max(1, (len(selected) + LIST_PER_PAGE - 1) // LIST_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+
+    text, page, total_pages = _list_service.format_workshop_list(
+        workshop, selected, page=page, per_page=LIST_PER_PAGE
+    )
+    await query.edit_message_text(
+        text,
+        reply_markup=_list_workshop_keyboard(
+            all_workshops, page=page, total_pages=total_pages, active=workshop
+        ),
+        parse_mode="HTML",
+    )
+    return ConversationHandler.END
+
+
+# ─────────────────────────────────────────────
 # /help command
 # ─────────────────────────────────────────────
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1018,9 +1321,11 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/cancel — Huỷ thao tác hiện tại\n"
         "/x      — Màn hình cấu hình Xưởng & Vị trí\n"
         "/l [vị_trí]   — Thiết lập vị trí cột nhanh\n"
-        "/f [mã_mmtb]   — Tìm MMTB có sẵn\n"
-        "/qr [mã_mmtb]  — Gửi lại mã QR của thiết bị\n"
+        "/sua &lt;mã&gt;  — Sửa một thiết bị đã có (/f cũng được)\n"
+        "/list [xưởng] — Danh sách thiết bị theo xưởng\n"
+        "/the &lt;mã&gt;   — Gửi lại mã QR của thiết bị (/qr cũng được)\n"
         "/n      — Thêm thiết bị thủ công\n"
+        "/hdsd   — Hướng dẫn chi tiết theo từng chức năng\n"
         "/help   — Xem hướng dẫn này\n\n"
         "<b>Về mã QR:</b>\n"
         "📷 Dòng 1 chứa toàn bộ thông tin máy → quét được <b>không cần mạng</b>.\n"
@@ -2777,13 +3082,17 @@ async def handle_manual_save_confirmation(update: Update, context: ContextTypes.
 async def find_mmtb_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Entry point for /f <mã>. Searches the sheet and offers an edit option."""
     text  = update.message.text.strip()
-    match = re.match(r'^/f(?:\s+(.+))?$', text, re.IGNORECASE)
+    # Accept every spelling that reaches this handler: /f, /sua and /edit. The
+    # old pattern only matched "/f", so /sua would have fallen through with an
+    # empty code and never found the machine.
+    match = re.match(r'^/(?:f|sua|edit)(?:\s+(.+))?$', text, re.IGNORECASE)
     mmtb_code = match.group(1).strip() if (match and match.group(1)) else ""
 
     if not mmtb_code:
         await update.message.reply_text(
-            "🔍 Vui lòng nhập mã MMTB cần tìm.\n"
-            "Ví dụ: `/f B001`",
+            "🔍 Vui lòng nhập mã MMTB cần sửa.\n"
+            "Ví dụ: `/sua B22401844` (hoặc `/f B22401844`)\n\n"
+            "Chưa biết mã? Xem danh sách theo xưởng bằng `/list`.",
             parse_mode="Markdown",
         )
         return ConversationHandler.END
@@ -3646,6 +3955,10 @@ conv_handler = ConversationHandler(
     entry_points=[
         MessageHandler(filters.PHOTO, handle_photo),
         CommandHandler("f", find_mmtb_cmd),      # /f <mã> — find & edit flow
+        # Vietnamese alias: operators kept asking which command edits a machine,
+        # and "/f" says nothing to them. Same handler, same argument, so both
+        # spellings stay in step by construction.
+        CommandHandler(["sua", "edit"], find_mmtb_cmd),
         CommandHandler("n", new_manual_cmd),      # /n — manual add flow
     ],
     states={
@@ -3991,6 +4304,14 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("qr",     qr_cmd))
     app.add_handler(CommandHandler("the",    qr_cmd))
 
+    # ── Guide + equipment list ────────────────────────────────────────────────
+    # `/hdsd` is the Vietnamese spelling operators actually type; `/huongdan` and
+    # `/guide` are kept so an English speaker is not stranded.
+    app.add_handler(CommandHandler(["hdsd", "huongdan", "guide"], hdsd_cmd))
+    app.add_handler(CallbackQueryHandler(handle_guide_callback, pattern="^guide:"))
+    app.add_handler(CommandHandler(["list", "ds", "danhsach"], list_cmd))
+    app.add_handler(CallbackQueryHandler(handle_list_callback, pattern="^list(page)?:"))
+
     # ── QR deep-link inline buttons (edit / re-send label) ────────────────────
     app.add_handler(CallbackQueryHandler(handle_qr_callback, pattern="^qr_(edit|again):"))
 
@@ -4002,6 +4323,14 @@ if __name__ == "__main__":
     app.add_handler(MessageHandler(
         filters.TEXT & filters.Regex(r'^📚 Đọc nhiều hình$'),
         handle_enter_multi_image,
+    ))
+    app.add_handler(MessageHandler(
+        filters.TEXT & filters.Regex(f'^{re.escape(MENU_TEXT_LIST)}$'),
+        handle_menu_list_button,
+    ))
+    app.add_handler(MessageHandler(
+        filters.TEXT & filters.Regex(f'^{re.escape(MENU_TEXT_GUIDE)}$'),
+        handle_menu_guide_button,
     ))
     app.add_handler(MessageHandler(
         filters.TEXT & filters.Regex(r'^📷 Đọc 1 hình$'),

@@ -45,7 +45,9 @@ This project delivers a dual-service architecture:
 - **Batch / Multi-Image OCR Mode ("📚 Đọc nhiều hình")**: Accumulate a queue of multiple label photos, trigger concurrent OCR (`asyncio.gather`), automatically evaluate validity, detect within-batch and sheet duplicates, and batch-save all valid items in a single click.
 - **Factory & Workshop Hierarchy Selection (`/x`)**: An inline interactive wizard to configure factory facilities (e.g. An Hạ, Long An, Miền Trung, Nghi Sơn, Vũng Tàu), sub-workshops, and plant column coordinates (`A`–`F`, `1`–`25`).
 - **Quick Location Adjustment (`/l [vị_trí]`)**: Set or update user default plant column coordinates instantly. After saving any record, the bot displays inline stepper buttons (`⬅️ dec`, `🆗 keep`, `➡️ inc`) to update location without typing.
-- **Equipment Sheet Lookup & In-Place Editing (`/f [mã_mmtb]`)**: Look up existing machines in Google Sheets by ID code, display current parameters, and trigger field-by-field updates back into the existing sheet row.
+- **Equipment Sheet Lookup & In-Place Editing (`/sua <mã_mmtb>`, alias `/f` / `/edit`)**: Look up existing machines in Google Sheets by ID code, display current parameters, and trigger field-by-field updates back into the existing sheet row.
+- **Equipment List by Workshop (`/list [xưởng]`)**: Read the sheet and show equipment grouped by workshop — an overview with per-workshop counts, then a detail page per workshop with name, code, position and status. Workshop shortcuts and ‹ › pagination are inline buttons; matching ignores case and accents.
+- **Operator Guide (`/hdsd`)**: Topic-per-button help (OCR, editing, listing, labels, config) so the guide is readable on a phone instead of one long wall of text.
 - **Manual Equipment Addition (`/n`)**: Enter asset tags manually without a photo. Supports skipping unlabelled equipment, automatically storing `CHƯA CÓ MÃ`.
 - **Equipment Code Validation**: Validates all asset IDs against the factory code standard (`^B\d{8}$` — capital letter `B` followed by exactly 8 digits). Warnings let users correct mistakes or intentionally force-save non-standard tags.
 - **Sheet Duplicate Prevention**: Queries Google Sheets before persisting any record to prevent duplicate entries, warning the operator if a record with the same `Mã MMTB` already exists.
@@ -560,11 +562,13 @@ Industrial nameplates often feature challenging layouts: QR codes splitting text
 |---|---|---|
 | `/start` | `start` | Clears conversation state, displays welcome message with current default factory/workshop/location, and shows main ReplyKeyboard. |
 | `/help` | `help_cmd` | Displays bot usage guide and available commands. |
+| `/hdsd` (`/huongdan`, `/guide`) | `hdsd_cmd` | Operator guide with one inline button per topic (OCR, editing, listing, labels, config). Sections render on demand via `guide:<KEY>` → `handle_guide_callback`. |
+| `/list [xưởng]` (`/ds`, `/danhsach`) | `list_cmd` | Lists equipment from the sheet grouped by workshop. No argument shows a per-workshop overview with counts; an argument shows that workshop's machines (name, code, position, status), paginated at `LIST_PER_PAGE` (15) rows. Workshop buttons and ‹ › arrive as `list:<xưởng>` / `listpage:<xưởng>:<n>` → `handle_list_callback`. Matching ignores case and accents, so `ah2` finds `AH2`. |
 | `/cancel` | `cancel` | Cancels any ongoing conversation or review session and resets state. |
 | `/x` | `start_config_cmd` | Launches interactive multi-step wizard to select Factory -> Workshop -> Column Letter -> Column Number. |
 | `/ws` | `ws_redirect_cmd` | Legacy command notice redirecting users to `/x`. |
 | `/l [vị_trí]` | `set_location_cmd` | Quick-sets default column grid location (e.g. `/l B16`). If run without arguments, prompts for text. |
-| `/f [mã_mmtb]` | `find_mmtb_cmd` | Searches Google Sheets for an existing machine code, displays current data, and offers field-by-field in-place editing. |
+| `/sua <mã_mmtb>` (`/f`, `/edit`) | `find_mmtb_cmd` | Searches Google Sheets for an existing machine code, displays current data, and offers field-by-field in-place editing. All three spellings hit the same handler and the regex accepts any of them. |
 | `/n` | `new_manual_cmd` | Initiates manual equipment addition without a photo. Supports skipping unlabelled tags (`CHƯA CÓ MÃ`). |
 | `/qr [mã_mmtb]` | `qr_cmd` | Re-issues the QR label for an existing machine (looked up live from Google Sheets). |
 | `/start <mã_mmtb>` | `start` → `_handle_start_deeplink` | Deep-link entry point (used by the `QRCODE` sheet column): shows the live sheet card plus **Sửa thiết bị này** / **In lại thẻ** buttons. Not needed for the printed label, whose QR carries the data itself. |
@@ -572,6 +576,8 @@ Industrial nameplates often feature challenging layouts: QR codes splitting text
 | `qr_again:<code>` | `handle_qr_callback` | From a scanned label: re-sends the QR image. |
 | `📷 Đọc 1 hình` | `handle_main_menu_single` | Switches bot into single-image OCR mode. |
 | `📚 Đọc nhiều hình`| `handle_enter_multi_image` | Switches bot into multi-image queue mode. |
+| `📋 Danh sách thiết bị` | `handle_menu_list_button` | Same as `/list` (no argument → workshop overview). The reply keyboard sends text, not a command, so it needs its own entry point. |
+| `📖 Hướng dẫn` | `handle_menu_guide_button` | Same as `/hdsd`. |
 | `▶️ Tiến hành đọc` | `handle_multi_proceed` | Validates collected photo queue and opens OCR engine picker for concurrent batch execution. |
 | `↩️ Trở về` | `handle_multi_go_back` | Exits multi-image queue mode and returns to main menu. |
 | `pos_set:<pos>` | `handle_position_adjustment_callback` | Inline button callback triggered by `⬅️`, `🆗`, or `➡️` to increment, keep, or decrement column grid position. |

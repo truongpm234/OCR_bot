@@ -50,6 +50,17 @@ class SheetService:
         """Runs lookup_row_by_mmtb_sync in a thread pool."""
         return await asyncio.to_thread(lookup_row_by_mmtb_sync, mmtb_code)
 
+    async def list_equipment(self) -> List[dict]:
+        """Every data row of the sheet, for the ``/list`` command.
+
+        Runs the blocking gspread read in a thread so polling is not stalled
+        while the sheet is fetched. Raises on failure: the caller shows the
+        reason instead of an empty list that looks like "no equipment".
+        """
+        from bot.services import equipment_list_service
+
+        return await asyncio.to_thread(equipment_list_service.read_equipment_rows)
+
     async def update_row_in_sheet(
         self,
         row_index: int,
