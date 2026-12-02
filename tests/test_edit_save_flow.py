@@ -159,10 +159,11 @@ async def test_save_resolves_row_from_sheet_when_index_is_missing(monkeypatch):
         updates["looked_up"] = code
         return {"row_index": 77, "kv": {"Mã MMTB": code}}
 
-    async def _update_row(row_index, row_data, source="FIND_UPDATE", changed_keys=None):
+    async def _update_row(row_index, row_data, source="FIND_UPDATE", changed_keys=None, note_value=None):
         updates["row_index"] = row_index
         updates["row_data"] = row_data
         updates["changed_keys"] = changed_keys
+        updates["note_value"] = note_value
         return True
 
     monkeypatch.setattr(

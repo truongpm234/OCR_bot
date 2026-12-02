@@ -88,9 +88,9 @@ _DEFAULT_FONT_BOLD = _FONT_DIR / "OpenSans-Bold.ttf"
 _LOGO_DIR = Path(__file__).resolve().parents[2] / "assets" / "logo"
 _DEFAULT_LOGO = _LOGO_DIR / "logo.png"
 
-#: Logo height as a fraction of the QR box height. Deliberately small: the logo
+#: Logo height as a fraction of the QR box height. Kept modest: the logo
 #: identifies the card, it must not compete with the machine data.
-LOGO_HEIGHT_RATIO = float(os.getenv("LABEL_LOGO_HEIGHT_RATIO", "0.16"))
+LOGO_HEIGHT_RATIO = float(os.getenv("LABEL_LOGO_HEIGHT_RATIO", "0.32"))
 
 #: Fields drawn on the label, in order: (sheet column name, display label).
 LABEL_FIELDS: Tuple[Tuple[str, str], ...] = (
@@ -242,14 +242,37 @@ def _error_level():
 
 
 def _label_values(kv: Optional[Dict[str, Any]]) -> list:
-    """``[(display label, value), ...]`` in label order, blanks as ``—``."""
+    """``[(display label, value), ...]`` in label order, blanks as ``—``.
+
+    ``NGÀY KIỂM TRA`` is special: the label is rendered from the bot's working
+    ``kv``, which only carries the date when the OCR/insert path put it there.
+    A record opened with ``/f`` (or any older row) has no such key, so the cell
+    rendered as ``—`` even though the sheet's column I is populated. Falling back
+    to today's date means the printed card always carries an inspection date,
+    which is what the operator asked for.
+    """
     out = []
     for key, display in LABEL_FIELDS:
         value = _get_field(kv, key)
         if key == "Vị trí":
             value = normalize_position(value) or value
+        elif key == "NGÀY KIỂM TRA" and not value:
+            value = _today_ddmmyyyy()
         out.append((display, value or EMPTY_MARK))
     return out
+
+
+def _today_ddmmyyyy() -> str:
+    """Today's date in the sheet's own format, using the factory timezone."""
+    try:
+        from app.helpers import today_ddmmyyyy
+
+        return today_ddmmyyyy()
+    except Exception:  # pragma: no cover - helpers not importable (tests)
+        from datetime import datetime
+
+        return datetime.now().strftime("%d/%m/%Y")
+
 
 
 def build_label_image(
@@ -295,6 +318,12 @@ def build_label_image(
     scratch = Image.new("RGB", (10, 10), "white")
     meas = ImageDraw.Draw(scratch)
 
+    # The header band must be tall enough for the logo *and* the title, because
+    # a logo taller than the title would otherwise push into the first field row
+    # ("TÊN MMTB") — which is exactly what a 2x logo did.
+    title_band = int(px * 0.58)
+    header_h = max(logo_img.height if logo_img is not None else 0, title_band)
+
     # The label column is as wide as the widest field name, plus a gap, so
     # "TRẠNG THÁI" can never overlap its value.
     label_col = max(meas.textlength(d, font=label_font) for d, _v in values)
@@ -313,6 +342,10 @@ def build_label_image(
     for _display, wrapped in rows:
         text_height += len(wrapped) * (int(px * 0.44) + line_gap)
 
+    # A tall logo must not eat into the field rows: reserve its full height plus
+    # the separator padding instead of the title's fixed band.
+    text_height = max(text_height, header_h + int(px * 0.34))
+
     qr_gap = int(px * 0.45) if qr_px else 0
 
     # The title starts to the right of the logo, so the widest thing on the top
@@ -324,7 +357,9 @@ def build_label_image(
     # Height must fit whichever is taller: the text block, or the QR band.
     # No caption is drawn under the QR any more, so the band is the QR alone.
     qr_band = (int(px * 0.75) + qr_px) if qr_px else 0
-    content_height = max(text_height, qr_band, int(px * 1.2))
+    # `text_height` now already includes the (possibly taller) header band, so
+    # the canvas must follow it or the last row is clipped by the outer border.
+    content_height = max(text_height, qr_band, int(px * 1.2)) + int(px * 0.2)
 
     canvas_w = margin * 2 + content_width
     canvas_h = margin * 2 + content_height
@@ -343,8 +378,10 @@ def build_label_image(
             image.paste(logo_img, (margin, y))
 
     title_x = margin + logo_w + logo_gap
-    draw.text((title_x, y), "THẺ THIẾT BỊ", font=title_font, fill="black")
-    y += int(px * 0.58)
+    draw.text((title_x, margin), "THẺ THIẾT BỊ", font=title_font, fill="black")
+    # The separator sits below whichever is taller: the logo or the title.
+    y = margin + header_h
+    y += int(px * 0.06)
 
     draw.line(
         [(margin, y), (canvas_w - margin, y)],

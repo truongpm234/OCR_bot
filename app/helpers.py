@@ -1314,6 +1314,7 @@ def update_row_in_sheet_sync(
     row_data: list,
     source: str = "FIND_UPDATE",
     changed_keys: Optional[Iterable[str]] = None,
+    note_value: Optional[str] = None,
 ) -> bool:
     """Updates a specific row in the Google Sheet in-place.
 
@@ -1353,7 +1354,8 @@ def update_row_in_sheet_sync(
 
         if changed_keys is not None:
             written = _write_only_changed_columns(
-                worksheet, row_index, payload, changed_keys, source
+                worksheet, row_index, payload, changed_keys, source,
+                note_value=note_value,
             )
             return written
 
@@ -1384,6 +1386,14 @@ UPDATE_COLUMN_KEYS: tuple = (
     "status",
 )
 
+#: ``kv`` key holding the operator note. It lives outside A..F (column G), so an
+#: edit to it is handled separately instead of being folded into the
+#: ``UPDATE_COLUMN_KEYS`` list — otherwise ``_normalise_changed_keys(['note'])``
+#: silently resolves to nothing and the note is never written.
+NOTE_KV_KEY = "note"
+#: Sheet column that holds the note (0-based; G).
+NOTE_COLUMN_INDEX = 6
+
 
 def _normalise_changed_keys(changed_keys: Iterable[str]) -> set:
     """Normalise an operator-supplied set of edited ``kv`` keys.
@@ -1410,12 +1420,25 @@ def _normalise_changed_keys(changed_keys: Iterable[str]) -> set:
     return changed
 
 
+def _wants_note_update(changed_keys) -> bool:
+    """True when the operator edited the NOTE (column G).
+
+    NOTE is outside ``A..F``, so it cannot be represented in
+    :func:`_normalise_changed_keys`; the caller writes that cell separately.
+    """
+    if not changed_keys:
+        return False
+    wanted = {_normalize(NOTE_KV_KEY), _normalize("NOTE"), _normalize("ghi chu")}
+    return any(_normalize(str(k)) in wanted for k in changed_keys if k)
+
+
 def _write_only_changed_columns(
     worksheet,
     row_index: int,
     payload: list,
     changed_keys: Iterable[str],
     source: str,
+    note_value: Optional[str] = None,
 ) -> bool:
     """Write just the columns the operator actually edited.
 
@@ -1424,10 +1447,17 @@ def _write_only_changed_columns(
     sending a value for every column in between, which is exactly how an edit
     to ``Vị trí`` used to rewrite ``TÊN MMTB``.
 
-    Returns True when at least one column was written.
+    ``note_value`` (column G) is written only when the operator edited the note,
+    detected by :func:`_wants_note_update`. Passing ``None`` means "the note was
+    not touched", so an existing note always survives an edit to another field.
+
+    Returns True when the writes succeeded (including the "nothing changed"
+    case, which intentionally writes nothing).
     """
     wanted = _normalise_changed_keys(changed_keys)
-    if not wanted:
+    write_note = _wants_note_update(changed_keys)
+
+    if not wanted and not write_note:
         # Nothing was edited: rewriting the row would only risk clobbering it.
         logger.info(
             f"[{source}] Row {row_index}: no column marked as changed — nothing written."
@@ -1447,6 +1477,16 @@ def _write_only_changed_columns(
             }
         )
         written_columns.append(f"{letter}={payload[index]!r}")
+
+    if write_note:
+        letter = _col_letter(NOTE_COLUMN_INDEX)
+        cells.append(
+            {
+                "range": f"{letter}{row_index}",
+                "values": [[note_value or ""]],
+            }
+        )
+        written_columns.append(f"{letter}={note_value or ''!r}")
 
     if not cells:
         logger.warning(

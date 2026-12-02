@@ -212,9 +212,10 @@ async def test_find_save_passes_only_the_edited_keys(monkeypatch):
     async def _lookup(code):
         return {"row_index": 12, "kv": {"Mã MMTB": code}}
 
-    async def _update(row_index, row_data, source="FIND_UPDATE", changed_keys=None):
+    async def _update(row_index, row_data, source="FIND_UPDATE", changed_keys=None, note_value=None):
         captured["row_index"] = row_index
         captured["changed_keys"] = changed_keys
+        captured["note_value"] = note_value
         return True
 
     monkeypatch.setattr(
@@ -282,6 +283,133 @@ def test_note_slot_is_not_in_the_sequential_fields():
     assert initbot.NOTE_KEY not in keys
     # ...but it *is* addressable from the menu.
     assert initbot._picker_slot_key(len(initbot.FIELDS)) == initbot.NOTE_KEY
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5. NOTE edits reach column G (it lives outside A..F)
+# ─────────────────────────────────────────────────────────────────────────────
+def test_note_edit_writes_column_g():
+    """A note-only edit must write G, and nothing else."""
+    calls = []
+
+    class _Worksheet:
+        def batch_update(self, cells):
+            calls.extend(cells)
+
+    payload = ["NAME", "B1", "TTC-500T", "AH2", "B6-7", "Đang hoạt động"]
+
+    ok = helpers._write_only_changed_columns(
+        _Worksheet(), 12, payload, ["note"], "TEST", note_value="đã sửa"
+    )
+
+    assert ok is True
+    assert calls == [{"range": "G12", "values": [["đã sửa"]]}]
+
+
+def test_note_and_field_edits_write_both_columns():
+    calls = []
+
+    class _Worksheet:
+        def batch_update(self, cells):
+            calls.extend(cells)
+
+    payload = ["NAME", "B1", "TTC-500T", "AH2", "B9-9", "Đang hoạt động"]
+
+    helpers._write_only_changed_columns(
+        _Worksheet(), 12, payload, ["note", "Vị trí"], "TEST", note_value="x"
+    )
+
+    assert {"range": "E12", "values": [["B9-9"]]} in calls
+    assert {"range": "G12", "values": [["x"]]} in calls
+    assert len(calls) == 2
+
+
+def test_editing_another_field_never_overwrites_the_existing_note():
+    """Editing Vị trí must leave column G alone, even though note_value is set."""
+    calls = []
+
+    class _Worksheet:
+        def batch_update(self, cells):
+            calls.extend(cells)
+
+    payload = ["NAME", "B1", "TTC-500T", "AH2", "B9-9", "Đang hoạt động"]
+
+    helpers._write_only_changed_columns(
+        _Worksheet(), 12, payload, ["Vị trí"], "TEST", note_value="KHÔNG ĐƯỢC GHI"
+    )
+
+    assert calls == [{"range": "E12", "values": [["B9-9"]]}]
+
+
+def test_wants_note_update_recognises_the_note_spellings():
+    assert helpers._wants_note_update(["note"]) is True
+    assert helpers._wants_note_update(["NOTE"]) is True
+    assert helpers._wants_note_update(["Vị trí"]) is False
+    assert helpers._wants_note_update([]) is False
+
+
+@pytest.mark.asyncio
+async def test_typed_note_in_the_menu_returns_to_the_menu():
+    """Typing a note from /f must NOT save the row — it goes back to the menu."""
+    ctx = _Context(
+        {
+            "kv": {"machine_name": "MÁY HÀN", "Mã MMTB": "B22401844"},
+            "picker_index": 6,
+        }
+    )
+
+    state = await initbot.handle_note_input(_Update("đã sửa đầu máy"), ctx)
+
+    assert state == initbot.EDIT_PICK, "a menu note edit must return to the menu"
+    assert ctx.user_data["kv"]["note"] == "đã sửa đầu máy"
+    assert ctx.user_data[initbot.EDITED_KEYS] == {"note"}
+    # The machine name was not touched.
+    assert ctx.user_data["kv"]["machine_name"] == "MÁY HÀN"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 6. The printed card always carries an inspection date
+# ─────────────────────────────────────────────────────────────────────────────
+def test_label_prints_todays_date_when_the_record_has_none():
+    """A /f row has no NGÀY KIỂM TRA key, but the card must still show a date."""
+    from datetime import datetime
+
+    from bot.services import label_service
+
+    kv = {
+        "machine_name": "MÁY HÀN CO2",
+        "Mã MMTB": "B22401844",
+        "Model": "TTC-500T",
+        "Xưởng": "AH2",
+        "Vị trí": "B6-7",
+        "status": "Đang hoạt động",
+    }
+
+    values = dict(label_service._label_values(kv))
+
+    assert values["KIỂM TRA"] != label_service.EMPTY_MARK
+    assert values["KIỂM TRA"] == datetime.now().strftime("%d/%m/%Y")
+
+
+def test_label_keeps_an_explicit_inspection_date():
+    from bot.services import label_service
+
+    kv = {
+        "machine_name": "MÁY HÀN",
+        "Mã MMTB": "B22401844",
+        "NGÀY KIỂM TRA": "15/03/2025",
+    }
+
+    values = dict(label_service._label_values(kv))
+
+    assert values["KIỂM TRA"] == "15/03/2025"
+
+
+def test_label_logo_is_drawn_at_double_the_old_size():
+    """The operator asked for the logo at 2x the previous height ratio."""
+    from bot.services import label_service
+
+    assert label_service.LOGO_HEIGHT_RATIO == pytest.approx(0.32)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

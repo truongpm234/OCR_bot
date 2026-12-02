@@ -56,14 +56,21 @@ class SheetService:
         row_data: list,
         source: str = "FIND_UPDATE",
         changed_keys=None,
+        note_value=None,
     ) -> bool:
         """Runs update_row_in_sheet_sync in a thread pool.
 
         ``changed_keys`` restricts the write to the columns the operator
         actually edited, so fixing Vị trí leaves TÊN MMTB exactly as it was.
+        ``note_value`` is written to column G only when the note was edited.
         """
         return await asyncio.to_thread(
-            update_row_in_sheet_sync, row_index, row_data, source, changed_keys
+            update_row_in_sheet_sync,
+            row_index,
+            row_data,
+            source,
+            changed_keys,
+            note_value,
         )
 
     async def lookup_row_by_mmtb_raise_errors(self, mmtb_code: str) -> Optional[dict]:
