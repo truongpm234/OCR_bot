@@ -1697,10 +1697,23 @@ async def _store_note_and_return(
 
 
 async def handle_note_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Store the typed note (``-`` = leave empty) and carry on to the save."""
+    """Store the typed note and continue the flow that asked for it.
+
+    Two flows reach this handler and they must not be conflated:
+
+    * **field menu** (``picker_index`` is set) — the operator is editing a row
+      they already opened with ``/f``; typing a note must return to the menu so
+      they can keep editing, exactly like the other fields.
+    * **save path** (no ``picker_index``) — the conversational save was paused
+      for the note, so it resumes and writes the row.
+
+    Reading the flag here (instead of hard-coding ``False``) is what makes
+    "sửa ghi chú ở đầu" and "sửa ghi chú ở cuối" behave the same.
+    """
     raw = (update.message.text or "").strip()
+    return_to_picker = context.user_data.get("picker_index") is not None
     return await _store_note_and_return(
-        update, context, raw, return_to_picker=False
+        update, context, raw, return_to_picker=return_to_picker
     )
 
 
@@ -2823,7 +2836,11 @@ async def handle_find_save_confirmation(update: Update, context: ContextTypes.DE
         changed_keys = _edited_key_list(context)
 
         success = await sheet_service.update_row_in_sheet(
-            row_index, row_data, "FIND_UPDATE", changed_keys=changed_keys
+            row_index,
+            row_data,
+            "FIND_UPDATE",
+            changed_keys=changed_keys,
+            note_value=(kv.get(NOTE_KEY) or "").strip(),
         )
 
         if success:
