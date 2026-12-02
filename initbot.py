@@ -7,7 +7,14 @@ from typing import Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, ReplyKeyboardRemove
+from telegram import (
+    BotCommand,
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+)
 from telegram.ext import (
     ApplicationBuilder,
     ApplicationHandlerStop,
@@ -1029,6 +1036,20 @@ GUIDE_SECTIONS: dict = {
         "<b>Ghi chú (cột NOTE)</b> có 3 nút chọn nhanh:\n"
         "• ⛔ Không mã\n• ⏸️ Dừng chờ kế hoạch\n• 🔁 Kiểm tra lại\n"
         "hoặc bấm <b>📝 Nhập ghi chú khác</b> để tự viết."
+    ),
+    "ADD": (
+        "✍️ Thêm máy mới (không cần quét)",
+        "<code>/n</code> — thêm <b>một máy</b> bằng tay, không cần chụp ảnh nhãn.\n\n"
+        "Bot hỏi lần lượt từng trường: Tên thiết bị → Mã MMTB → Model → "
+        "Xưởng → Vị trí → Trạng thái.\n"
+        "• Gửi <code>-</code> để bỏ qua một trường.\n"
+        "• Bấm <b>📋 Chọn field khác để sửa</b> để nhảy thẳng tới trường cần nhập, "
+        "không phải đi qua hết.\n\n"
+        "💡 Máy <b>chưa có tem</b>? Cứ bỏ qua Mã MMTB — bot tự tạo mã tạm "
+        "<code>NG</code> + ngày giờ (ví dụ <code>NG021226013657</code>). "
+        "Nhờ vậy dòng không bị trống và vẫn sửa lại được bằng "
+        "<code>/sua</code> sau này.\n\n"
+        "Lưu xong có thể chạy <code>/n</code> tiếp để nhập máy kế tiếp."
     ),
     "SUA": (
         "✏️ Sửa một thiết bị đã có",
@@ -2122,29 +2143,41 @@ class _AnonymousUser:
     id = 0
 
 
+#: Process-wide record of generated codes, keyed by Telegram user id.
+#:
+#: Deliberately *not* stored in ``context.user_data``: every save ends with
+#: ``context.user_data.clear()``, so a set kept there was wiped between saves and
+#: two machines added back-to-back in the same second still collided.
+_ISSUED_MMTB_CODES: dict = {}
+
 
 def _unique_mmtb_code(context: ContextTypes.DEFAULT_TYPE) -> str:
-    """Mint a ``NG<ddmmyyHHMMSS>`` code that does not exist in the sheet yet.
+    """Mint a ``NG<ddmmyyHHMMSS>`` code that was not handed out already.
 
-    Two machines photographed in the same second would otherwise get the same
-    placeholder. The suffix ``-2``, ``-3``… is appended only when the base code
-    is already taken, so a normal save keeps the plain timestamp.
+    Two machines entered in the same second would otherwise share a placeholder
+    and look like one duplicated row in the sheet. The suffix ``-2``, ``-3``… is
+    appended only on collision, so a normal save keeps the plain timestamp.
     """
     base = generate_mmtb_code()
 
-    # Prefer the already-loaded code list: a call to the Sheets API per machine
-    # would slow every save down for a case that is rare.
+    user = getattr(context, "_mmtb_user_id", None)
+    if user is None:
+        user = (context.user_data or {}).get("_mmtb_user_id", "anon")
+    issued = _ISSUED_MMTB_CODES.setdefault(user, set())
+
+    # Plus whatever the caller pre-loaded, so a real sheet read can seed this.
     existing_codes = context.user_data.get("existing_mmtb_codes") or set()
 
     code = base
     suffix = 1
-    while code in existing_codes:
+    while code in issued or code in existing_codes:
         suffix += 1
         code = f"{base}-{suffix}"
 
     if suffix > 1:
         logging.info(f"[MMTB_VALIDATION] Same-second collision on '{base}' → '{code}'")
 
+    issued.add(code)
     return code
 
 
@@ -2994,11 +3027,17 @@ async def new_manual_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["processing_time"] = "—"
     context.user_data["field_index"]     = 0
     context.user_data["is_manual_add"]   = True
+    # Keys the generated-code registry to this operator (see `_unique_mmtb_code`).
+    context.user_data["_mmtb_user_id"]   = user_id
 
     await update.message.reply_text(
         "✍️ <b>Thêm thiết bị thủ công</b>\n\n"
-        "Chọn trường cần nhập bên dưới, hoặc nhập lần lượt theo thứ tự.\n\n"
-        "💡 Nếu bỏ qua <b>Mã MMTB</b>, hệ thống sẽ ghi <code>CHƯA CÓ MÃ</code>.",
+        "Trả lời lần lượt 6 trường, hoặc bấm <b>📋 Chọn field khác để sửa</b> "
+        "để nhảy thẳng tới trường cần nhập.\n"
+        "Gửi <code>-</code> để bỏ qua một trường.\n\n"
+        "💡 Máy chưa có tem? Cứ bỏ qua <b>Mã MMTB</b> — bot tự tạo mã tạm "
+        "<code>NG</code> + ngày giờ (ví dụ <code>NG021226013657</code>) để dòng "
+        "không bị trùng.",
         parse_mode="HTML",
     )
     await _show_field_picker(context, update.message.chat_id, note="Chọn trường để nhập:")
@@ -3027,6 +3066,14 @@ async def handle_manual_save_confirmation(update: Update, context: ContextTypes.
         )
         context.user_data.clear()
         return ConversationHandler.END
+
+    # The manual flow used to skip validation entirely, so a machine added with
+    # an empty Mã MMTB reached the sheet with a blank column B — a row that can
+    # never be found again with /sua. Validate here exactly like the OCR paths
+    # do: a blank code is minted, a malformed one opens the warning step.
+    warn_state = await _do_mmtb_validation_check(query, context, "TELEGRAM_MANUAL")
+    if warn_state is not None:
+        return warn_state
 
     await query.edit_message_text(
         "💾 *Đang lưu dữ liệu vào Google Sheets...*",
@@ -4262,6 +4309,38 @@ async def _post_init(application) -> None:
     if TELEGRAM_PROXY:
         logging.info(f"[BOT] Using outbound proxy for Telegram: {TELEGRAM_PROXY}")
     await _start_keepalive_server(application)
+    await _register_bot_commands(application)
+
+
+#: The command menu Telegram shows when an operator types "/".
+#:
+#: ``/n`` in particular was reachable only for someone who already knew it
+#: existed — the handler worked, but nothing advertised it.
+BOT_COMMANDS = [
+    ("n",       "Thêm 1 thiết bị thủ công (không cần quét)"),
+    ("sua",     "Sửa thông tin thiết bị theo mã MMTB"),
+    ("list",    "Danh sách thiết bị theo xưởng"),
+    ("x",       "Cấu hình xưởng / vị trí mặc định"),
+    ("qr",      "Xuất QR cho một mã MMTB"),
+    ("hdsd",    "Hướng dẫn sử dụng"),
+    ("cancel",  "Huỷ thao tác đang làm"),
+    ("help",    "Trợ giúp"),
+]
+
+
+async def _register_bot_commands(application) -> None:
+    """Publish :data:`BOT_COMMANDS` to Telegram's command menu.
+
+    Best-effort: a failure here only costs the menu, so it must never stop
+    polling from starting.
+    """
+    try:
+        await application.bot.set_my_commands(
+            [BotCommand(command, description) for command, description in BOT_COMMANDS]
+        )
+        logging.info(f"[BOT] Registered {len(BOT_COMMANDS)} commands in the menu")
+    except Exception as exc:  # pragma: no cover - network dependent
+        logging.warning(f"[BOT] Could not register the command menu: {exc}")
 
 
 async def _post_shutdown(application) -> None:

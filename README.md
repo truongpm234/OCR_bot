@@ -48,7 +48,7 @@ This project delivers a dual-service architecture:
 - **Equipment Sheet Lookup & In-Place Editing (`/sua <mã_mmtb>`, alias `/f` / `/edit`)**: Look up existing machines in Google Sheets by ID code, display current parameters, and trigger field-by-field updates back into the existing sheet row.
 - **Equipment List by Workshop (`/list [xưởng]`)**: Read the sheet and show equipment grouped by workshop — an overview with per-workshop counts, then a detail page per workshop with name, code, position and status. Workshop shortcuts and ‹ › pagination are inline buttons; matching ignores case and accents.
 - **Operator Guide (`/hdsd`)**: Topic-per-button help (OCR, editing, listing, labels, config) so the guide is readable on a phone instead of one long wall of text.
-- **Manual Equipment Addition (`/n`)**: Enter asset tags manually without a photo. Supports skipping unlabelled equipment, automatically storing `CHƯA CÓ MÃ`.
+- **Manual Equipment Addition (`/n`)**: Enter asset tags manually without a photo — one field at a time, or jump straight to a field from the picker menu. A machine with no label can skip **Mã MMTB**; the bot then mints a temporary `NG<ddmmyyHHMMSS>` code (suffixed `-2`, `-3`… if two are created in the same second) so the row is never blank and stays findable with `/sua`. Advertised in Telegram's command menu at startup.
 - **Equipment Code Validation**: Validates all asset IDs against the factory code standard (`^B\d{8}$` — capital letter `B` followed by exactly 8 digits). Warnings let users correct mistakes or intentionally force-save non-standard tags.
 - **Sheet Duplicate Prevention**: Queries Google Sheets before persisting any record to prevent duplicate entries, warning the operator if a record with the same `Mã MMTB` already exists.
 - **Printable Equipment Labels (NEW)**: Every successful save returns a **printable label PNG** for that machine — the six data fields plus the inspection date, and a QR code emitted at **exactly 3x3 cm** at 300 DPI (print at 100% scale). Tape it on the machine: **scanning the QR with any phone camera shows all 7 fields immediately** (6 data fields + inspection date). The code is *self-contained plain text*, so it works **offline, with no app, no bot account and no Telegram round-trip**. Re-issue any time with `/the [mã_mmtb]` (alias `/qr`). The QR stays scannable when printed small: error correction level **Q** (~25% recovery) and the full 4-module quiet zone. Vietnamese diacritics are rendered with a bundled Open Sans font (Apache-2.0, see `assets/fonts/`), so the label looks identical on Windows and on the Linux container. Set `LABEL_ENABLED=false` to go back to the plain QR photo. Batch saves still get one combined grid image.
@@ -61,7 +61,7 @@ This project delivers a dual-service architecture:
 | Field Name | Normalized Key | Example Values | Description |
 |---|---|---|---|
 | **Tên thiết bị** | `machine_name` | `MÁY HÀN CO2 TÂN THÀNH`, `MÁY TIỆN CNC` | Full equipment name, filtered from company branding |
-| **Mã MMTB** | `Mã MMTB` | `B22401469`, `B21600137`, `CHƯA CÓ MÃ` | Unique equipment identifier code (`B########`) |
+| **Mã MMTB** | `Mã MMTB` | `B22401469`, `B21600137`, `NG021226013657` | Unique equipment identifier code (`B########`). A machine added with no code gets a generated `NG` + timestamp placeholder. |
 | **Model** | `Model` | `TTC-500T`, `MZ-1000`, `HAAS ST-10` | Model number or machinery specification |
 | **Xưởng** | `Xưởng` | `AH6`, `Xưởng AH2`, `Phân xưởng 1` | Production workshop or department |
 | **Vị trí** | `Vị trí` | `RHT1`, `B16`, `C12 (AH2)` | Plant column, grid coordinate, or line position |
@@ -569,7 +569,7 @@ Industrial nameplates often feature challenging layouts: QR codes splitting text
 | `/ws` | `ws_redirect_cmd` | Legacy command notice redirecting users to `/x`. |
 | `/l [vị_trí]` | `set_location_cmd` | Quick-sets default column grid location (e.g. `/l B16`). If run without arguments, prompts for text. |
 | `/sua <mã_mmtb>` (`/f`, `/edit`) | `find_mmtb_cmd` | Searches Google Sheets for an existing machine code, displays current data, and offers field-by-field in-place editing. All three spellings hit the same handler and the regex accepts any of them. |
-| `/n` | `new_manual_cmd` | Initiates manual equipment addition without a photo. Supports skipping unlabelled tags (`CHƯA CÓ MÃ`). |
+| `/n` | `new_manual_cmd` | Initiates manual equipment addition without a photo. Fields are asked one at a time; send `-` to skip one, or use the picker to jump to a field. Skipping **Mã MMTB** mints a `NG<ddmmyyHHMMSS>` code so the row is never blank. |
 | `/qr [mã_mmtb]` | `qr_cmd` | Re-issues the QR label for an existing machine (looked up live from Google Sheets). |
 | `/start <mã_mmtb>` | `start` → `_handle_start_deeplink` | Deep-link entry point (used by the `QRCODE` sheet column): shows the live sheet card plus **Sửa thiết bị này** / **In lại thẻ** buttons. Not needed for the printed label, whose QR carries the data itself. |
 | `qr_edit:<code>` | `handle_qr_callback` | From a scanned label: seeds the conversation and enters the shared `/f` field-edit loop. |
