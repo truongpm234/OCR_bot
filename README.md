@@ -51,7 +51,8 @@ This project delivers a dual-service architecture:
 - **Manual Equipment Addition (`/n`)**: Enter asset tags manually without a photo — one field at a time, or jump straight to a field from the picker menu. A machine with no label can be saved with **⛔ Máy không có tem** (or by sending `-` at the **Mã MMTB** step); the bot then writes the literal text `CHƯA CÓ MÃ` into column B instead of inventing a code. That phrase is exempt from duplicate detection, so any number of untagged machines can coexist, and `/sua` still finds them once the real plate turns up. Advertised in Telegram's command menu at startup.
 - **Equipment Code Validation**: Validates all asset IDs against the factory code standard (`^B\d{8}$` — capital letter `B` followed by exactly 8 digits). Warnings let users correct mistakes or intentionally force-save non-standard tags.
 - **Sheet Duplicate Prevention**: Queries Google Sheets before persisting any record to prevent duplicate entries, warning the operator if a record with the same `Mã MMTB` already exists.
-- **Machine-Name Suggestions (`/n`)**: When the manual-add flow asks for **Tên thiết bị**, it offers the names already in the sheet as one-tap buttons, most-used first, each labelled with its most common model. Two machines of the same model are usually entered back to back and the second one has often lost its plate — retyping a long Vietnamese name on a phone is slow and a typo splits one machine type into two rows. Suggestions are read from the sheet (not a session cache), so a machine entered last year is offered too; a sheet read failure silently falls back to typing.
+- **Machine-Name Templates (`/n`, `/top10`)**: When the manual-add flow asks for **Tên thiết bị**, it offers the machine templates declared in the **`Danh sách các mẫu máy`** tab as one-tap buttons. Two machines of the same model are usually entered back to back and the second one has often lost its plate — retyping a long Vietnamese name on a phone is slow and a typo splits one machine type into two rows. Picking a template fills the **name** (always) and the **Model** (only when that field is still empty); **Mã MMTB, Xưởng and Vị trí are never filled**, because they differ per physical machine. The tab is read **once and cached in RAM**, so showing the list costs no network call — `/top10` prints the cached list and `/top10 reload` re-reads the tab after an edit, with no bot restart. When the tab does not exist yet the bot falls back to ranking the names already in the equipment sheet, so nothing breaks. Run `scratch/setup_template_tab.py` to create the tab with its header and a few starter rows.
+- **"Không có thông tin" — blank a field on purpose**: OCR reads what is printed, not what is true: a reflection can look like a model number and a smudged line like a workshop. Every field prompt (sequential review and the field menu) offers **🚫 Không có thông tin**, which writes an **empty cell** over the wrong value so it can be filled in by hand later. Not offered for **Mã MMTB** — a blank code breaks the duplicate check and the QR lookup, and an untagged machine already has its own phrase (`CHƯA CÓ MÃ`).
 - **QR Refresh (`/qrrefresh`)**: Rebuilds the **QRCODE** cell from the row's current data, for one machine or the whole sheet. The QR payload embeds the machine's fields, so it goes stale on any edit — including edits typed directly into Google Sheets, which the bot never sees and which previously could not be refreshed at all.
 - **Printable Equipment Labels (NEW)**: Every successful save returns a **printable label PNG** for that machine — the six data fields plus the inspection date, and a QR code emitted at **exactly 3x3 cm** at 300 DPI (print at 100% scale). Tape it on the machine: **scanning the QR with any phone camera shows all 7 fields immediately** (6 data fields + inspection date). The code is *self-contained plain text*, so it works **offline, with no app, no bot account and no Telegram round-trip**. Re-issue any time with `/the [mã_mmtb]` (alias `/qr`). The QR stays scannable when printed small: error correction level **Q** (~25% recovery) and the full 4-module quiet zone. Vietnamese diacritics are rendered with a bundled Open Sans font (Apache-2.0, see `assets/fonts/`), so the label looks identical on Windows and on the Linux container. Set `LABEL_ENABLED=false` to go back to the plain QR photo. Batch saves still get one combined grid image.
 - **Company logo on the label (NEW)**: the label prints the logo small in the **top-left corner**, beside the `THẺ THIẾT BỊ` header. Drop a PNG at `assets/logo/logo.png` (or point `LABEL_LOGO_PATH` at one); it is scaled to ~16% of the QR height and its aspect ratio is preserved. A missing or unreadable file is **not** an error — the label simply renders without a logo, because a save must never fail over decoration. Tune the size with `LABEL_LOGO_HEIGHT_RATIO` (default `0.16`). See `assets/logo/README.md`.
@@ -92,6 +93,26 @@ Guarantees enforced by `tests/test_sheet_write_contract.py`:
 - `NGÀY KIỂM TRA` (I) defaults to today (`dd/mm/yyyy`, factory timezone) on insert and is printed on the label. It is **not** overwritten by the `/f` edit flow, so the operator can back-date it.
 - A label is **only** issued for rows that were actually written.
 - Column A (`TÊN MMTB`) holds whatever was read or typed; the bot **never reorders columns**. Values are written exactly as they arrive, so OCR output and operator edits are preserved. If a scan genuinely puts a coordinate in the name column, fix it with `/f` — the sheet is where the mistake is visible. (`looks_like_position()` still logs a warning so the case is traceable.)
+
+### Machine-Name Templates (`Danh sách các mẫu máy`)
+A second tab in the same spreadsheet holds the machine types the operator enters most often. It is maintained **by hand** — the bot only reads it.
+
+| Column | Content | Read by the bot |
+|---|---|---|
+| `A` | `TÊN MÁY` — the machine name | yes |
+| `B` | `MODEL` | yes |
+| `C` | `XƯỞNG` | yes (shown by `/top10`, **not** prefilled) |
+| `D` onwards | free-form notes | **no** — ignored entirely |
+
+Row 1 is the header; data starts at row 2. Blank rows and rows without a name are skipped, duplicate names (ignoring case and accents) keep the first row, and at most **10** templates are offered.
+
+**Why a separate tab.** Ranking the names already in the equipment sheet works, but it costs a **full read of that sheet** every time the suggestion list is built, and the cost grows with the sheet. Ten hand-picked rows are cheap, and the result is cached in RAM, so showing the list costs no network call at all.
+
+**What picking a template fills.** The **name** always; the **Model** only when that field is still empty. **Mã MMTB, Xưởng and Vị trí are never filled** — they differ per physical machine, so a template value would be wrong more often than right. A value the operator already typed is never overwritten.
+
+**Refreshing.** The cache is read on first use. After editing the tab, run `/top10 reload` — no bot restart needed. `/top10` alone prints the cached list without touching the network.
+
+**Setting the tab up.** Run `scratch/setup_template_tab.py` (add `--dry-run` to preview). It creates the tab if missing, writes the header, and fills a few starter rows taken from the equipment sheet. It is safe to re-run: an existing header and existing data rows are left untouched. Override the tab name with `GOOGLE_SHEETS_TOP_TAB_NAME`, or set it to an empty string to disable the feature and fall back to ranking the equipment sheet.
 
 ### Editing Contract
 - Editing one field changes **that field only**. Every other value in the record — including `Trạng thái` and the OCR fields — is carried through untouched.
@@ -340,6 +361,7 @@ Configure your `.env` variables according to the table below:
 | `GOOGLE_SHEETS_NAME` | No | `OCR_EQ_PARSER` | Target Google Sheet title | `OCR_EQ_PARSER` |
 | `GOOGLE_SHEETS_TAB_INDEX` | No | `0` | 0-based tab/sheet index | `0` |
 | `GOOGLE_SHEETS_TAB_NAME` | No | — | Target tab/sheet name (overrides index if set) | `Sheet1` |
+| `GOOGLE_SHEETS_TOP_TAB_NAME` | No | `Danh sách các mẫu máy` | Tab holding the hand-maintained machine-name templates offered by `/n`. Set to an empty string to disable and fall back to ranking the names in the equipment sheet | `Danh sách các mẫu máy` |
 | `GOOGLE_SHEETS_CREDENTIALS_PATH` | No | `credentials.json` | Path to Google Service Account JSON | `credentials.json` |
 | `GOOGLE_SHEETS_CREDENTIALS_JSON` | No | — | Raw JSON string of credentials (for cloud envs) | `{"type": "service_account", ...}` |
 | `GOOGLE_SHEETS_DEDUP_ENABLED` | No | `true` | Enables/disables duplicate checking | `true` |
@@ -571,7 +593,8 @@ Industrial nameplates often feature challenging layouts: QR codes splitting text
 | `/ws` | `ws_redirect_cmd` | Legacy command notice redirecting users to `/x`. |
 | `/l [vị_trí]` | `set_location_cmd` | Quick-sets default column grid location (e.g. `/l B16`). If run without arguments, prompts for text. |
 | `/sua <mã_mmtb>` (`/f`, `/edit`) | `find_mmtb_cmd` | Searches Google Sheets for an existing machine code, displays current data, and offers field-by-field in-place editing. All three spellings hit the same handler and the regex accepts any of them. |
-| `/n` | `new_manual_cmd` | Initiates manual equipment addition without a photo. Fields are asked one at a time; send `-` to skip one, or use the picker to jump to a field. Skipping **Mã MMTB** (or tapping **⛔ Máy không có tem**) saves the literal `CHƯA CÓ MÃ` so the row is never blank. |
+| `/n` | `new_manual_cmd` | Initiates manual equipment addition without a photo. Fields are asked one at a time; send `-` to skip one, or use the picker to jump to a field. Skipping **Mã MMTB** (or tapping **⛔ Máy không có tem**) saves the literal `CHƯA CÓ MÃ` so the row is never blank. At the **Tên thiết bị** step it offers the templates from the `Danh sách các mẫu máy` tab; picking one fills the name and (when empty) the Model. Every field prompt also offers **🚫 Không có thông tin** → `field:clear` → `handle_field_clear_callback`, which blanks that field so it can be filled in by hand later. |
+| `/top10 [reload]` (`/mau`, `/mẫu`) | `top10_cmd` | Prints the machine templates the `/n` flow offers. No argument reads the **in-memory cache** (no network call); `reload` re-reads the `Danh sách các mẫu máy` tab, so an edit takes effect without restarting the bot. |
 | `/qr [mã_mmtb]` | `qr_cmd` | Re-issues the QR label for an existing machine (looked up live from Google Sheets). |
 | `/qrrefresh [mã_mmtb]` (`/taoqrcode`, `/refreshqr`) | `qrrefresh_cmd` | Rebuilds the **QRCODE** cell (column H) from the row's *current* data, writing the **label image** — the same PNG a normal save embeds, not the raw `MMTB\|...` payload. With no argument it first asks for the scope: **Tất cả dòng** (whole sheet) or **Một máy** (one machine by Mã MMTB). Passing a code skips the question. Only rows whose cell is not already an image are rewritten, and only column H is touched. Needed because the QR payload embeds the machine's fields, so it goes stale whenever a row is edited — including edits made by hand in Google Sheets, which the bot never sees. |
 | `/start <mã_mmtb>` | `start` → `_handle_start_deeplink` | Deep-link entry point (used by the `QRCODE` sheet column): shows the live sheet card plus **Sửa thiết bị này** / **In lại thẻ** buttons. Not needed for the printed label, whose QR carries the data itself. |
@@ -754,6 +777,13 @@ The repository includes several purpose-built diagnostic tools:
   python scratch/verify_sheet_write.py --dry-run   # read-only: header + dedup coverage
   python scratch/verify_sheet_write.py             # writes 1 test row, then deletes it
   ```
+- **Create / Repair the Machine-Template Tab** (writes only the header and starter rows; never overwrites existing data):
+  ```bash
+  python scratch/setup_template_tab.py --dry-run   # preview
+  python scratch/setup_template_tab.py             # create tab + header + starter rows
+  python scratch/setup_template_tab.py --no-starter-rows
+  ```
+  Sets up the `Danh sách các mẫu máy` tab the `/n` flow reads. Safe to re-run: an existing header and existing data rows are left untouched. Run `/top10 reload` in the bot afterwards.
 - **Pre-flight Check for `.env`** (run this first — nothing is written or sent):
   ```bash
   python scratch/check_env.py

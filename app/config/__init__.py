@@ -50,6 +50,13 @@ try:
 except ValueError:
     GOOGLE_SHEETS_TAB_INDEX = 0
 GOOGLE_SHEETS_ENABLED = bool(GOOGLE_SHEETS_CREDENTIALS_JSON) or os.path.exists(GOOGLE_SHEETS_CREDENTIALS_PATH)
+# Tab holding the hand-maintained machine-name templates offered during manual
+# add. Kept separate from the equipment sheet so the suggestion list costs ten
+# rows to read instead of the whole sheet. Set to "" to disable the feature and
+# fall back to ranking the names already in the equipment sheet.
+GOOGLE_SHEETS_TOP_TAB_NAME = os.getenv(
+    "GOOGLE_SHEETS_TOP_TAB_NAME", "Danh sách các mẫu máy"
+).strip()
 # Set to "false" in .env to allow all rows through without duplicate filtering
 GOOGLE_SHEETS_DEDUP_ENABLED = os.getenv("GOOGLE_SHEETS_DEDUP_ENABLED", "true").strip().lower() not in ("false", "0", "no")
 

@@ -339,7 +339,7 @@ STATUS_CHOICES: List[Tuple[str, str, str]] = [
 #: callback_data -> Vietnamese value stored in the sheet.
 STATUS_BY_CALLBACK: Dict[str, str] = {cb: value for _l, cb, value in STATUS_CHOICES}
 
-#: "Kh├┤ng c├│ th├┤ng tin" ΓÇö clear one field on purpose.
+#: "Không có thông tin" — clear one field on purpose.
 #:
 #: OCR sometimes reads a field that is not actually on the plate (a smudged
 #: label, a reflection read as a model number). The operator then has to either
@@ -347,16 +347,16 @@ STATUS_BY_CALLBACK: Dict[str, str] = {cb: value for _l, cb, value in STATUS_CHOI
 #: field instead, so the cell is left empty and can be filled in by hand
 #: whenever the real value turns up.
 #:
-#: It is deliberately **not** offered for M├ú MMTB: a machine with no plate has
+#: It is deliberately **not** offered for Mã MMTB: a machine with no plate has
 #: its own phrase (:data:`NO_CODE_PLACEHOLDER`) and a blank code would break the
 #: duplicate check and the QR lookup.
 CB_FIELD_CLEAR = "field:clear"
 
 #: Fields that may be blanked with :data:`CB_FIELD_CLEAR`.
 #:
-#: ``status`` is excluded because it is a picker with its own "Kh├┤ng x├íc ─æß╗ïnh"
-#: choice, and ``M├ú MMTB`` because a blank code is not a valid row.
-CLEARABLE_FIELDS = ("machine_name", "Model", "X╞░ß╗ƒng", "Vß╗ï tr├¡")
+#: ``status`` is excluded because it is a picker with its own "Không xác định"
+#: choice, and ``Mã MMTB`` because a blank code is not a valid row.
+CLEARABLE_FIELDS = ("machine_name", "Model", "Xưởng", "Vị trí")
 
 
 def status_keyboard(rows: int = 2) -> List[List[InlineKeyboardButton]]:
@@ -1067,6 +1067,65 @@ async def qrrefresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return QRREFRESH_ENTER_CODE
 
 
+async def top10_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """`/top10 [reload]` — show or reload the machine-name templates.
+
+    The templates live in their own sheet tab and are cached in RAM, which is
+    what makes the suggestion list free to show. The cost of that cache is that
+    an edit to the tab is invisible until the bot restarts — this command is
+    the escape hatch, so the operator never has to.
+
+    ``/top10`` alone only reads the cache (no network call); ``/top10 reload``
+    re-reads the tab.
+    """
+    from bot.services import top_names_service
+
+    arg = (context.args[0].strip().lower() if context.args else "")
+
+    if arg in ("reload", "nap", "nạp", "tailai", "tải lại"):
+        templates = top_names_service.load_cached(force=True)
+        header = "🔄 <b>Đã nạp lại danh sách mẫu máy</b>"
+    else:
+        templates = top_names_service.load_cached()
+        header = "📋 <b>Danh sách mẫu máy</b>"
+
+    if not templates:
+        await update.message.reply_text(
+            f"{header}\n\n"
+            "Chưa có mẫu máy nào.\n\n"
+            "Mở tab <b>Danh sách các mẫu máy</b> trong Google Sheets và điền:\n"
+            "<code>A</code> = TÊN MÁY · <code>B</code> = MODEL · "
+            "<code>C</code> = XƯỞNG\n"
+            "Dòng 1 là tiêu đề, dữ liệu từ dòng 2.\n\n"
+            "Điền xong chạy <code>/top10 reload</code> để bot đọc lại.",
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    lines = [header, ""]
+    for i, template in enumerate(templates, start=1):
+        name = html.escape(template.get("name") or "")
+        model = (template.get("model") or "").strip()
+        workshop = (template.get("workshop") or "").strip()
+        detail = " · ".join(
+            part for part in (f"<code>{html.escape(model)}</code>" if model else "",
+                              html.escape(workshop) if workshop else "")
+            if part
+        )
+        lines.append(f"{i}. <b>{name}</b>" + (f" — {detail}" if detail else ""))
+
+    lines += [
+        "",
+        f"<i>{len(templates)} mẫu. Khi thêm máy bằng /n, bấm một mẫu để điền "
+        "sẵn tên và model.</i>",
+        "",
+        "Sửa tab xong, chạy <code>/top10 reload</code> để bot đọc lại.",
+    ]
+
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+    return ConversationHandler.END
+
+
 async def handle_qrrefresh_scope_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
@@ -1247,6 +1306,12 @@ GUIDE_SECTIONS: dict = {
         "không phải đi qua hết.\n"
         "• Đổi ý? Bấm <b>↩️ Quay lại danh sách</b> — về menu trường, không lưu "
         "trường đang mở.\n\n"
+        "💡 <b>Mẫu máy</b>: ở bước Tên thiết bị, bot hiện sẵn các mẫu đã khai "
+        "trong tab <b>Danh sách các mẫu máy</b>. Bấm một mẫu là điền luôn tên "
+        "và model — xem mục <b>📋 Danh sách mẫu máy</b>.\n\n"
+        "🚫 <b>Không có thông tin</b>: OCR đọc sai một trường (hoặc đọc ra thứ "
+        "không có trên tem)? Bấm nút này để <b>để trống</b> trường đó — ô trong "
+        "Sheets sẽ trống và bạn điền tay sau. Không áp dụng cho Mã MMTB.\n\n"
         f"💡 Máy <b>chưa có tem</b>? Bấm <b>⛔ Máy không có tem</b> — bot lưu "
         f"là <code>{NO_CODE_PLACEHOLDER}</code>. Nhiều máy cùng chưa có mã vẫn "
         f"lưu được (không bị coi là trùng). Khi tìm lại tem, dùng "
@@ -1303,6 +1368,25 @@ GUIDE_SECTIONS: dict = {
         "<code>/start</code> — xem lại cấu hình hiện tại\n"
         "<code>/cancel</code> — huỷ thao tác đang dở"
     ),
+    "TEMPLATE": (
+        "📋 Danh sách mẫu máy",
+        "Khi thêm máy bằng <code>/n</code>, bot hiện sẵn các <b>mẫu máy</b> để "
+        "bấm chọn thay vì gõ lại tên dài trên điện thoại.\n\n"
+        "<b>Cách khai báo mẫu</b>\n"
+        "Mở tab <b>Danh sách các mẫu máy</b> trong Google Sheets:\n"
+        "• Cột <code>A</code> — TÊN MÁY\n"
+        "• Cột <code>B</code> — MODEL\n"
+        "• Cột <code>C</code> — XƯỞNG\n"
+        "Dòng 1 là tiêu đề, dữ liệu từ dòng 2. Tối đa <b>10 mẫu</b>.\n\n"
+        "<b>Bấm một mẫu thì bot điền gì?</b>\n"
+        "• Tên máy — luôn điền\n"
+        "• Model — điền nếu ô đó đang trống\n"
+        "• Mã MMTB, Xưởng, Vị trí — <b>không</b> điền, vì mỗi máy một khác\n\n"
+        "<code>/top10</code> — xem danh sách mẫu đang dùng\n"
+        "<code>/top10 reload</code> — nạp lại sau khi sửa tab\n\n"
+        "<i>Bot giữ danh sách trong bộ nhớ nên hiện rất nhanh. Sửa tab xong "
+        "nhớ chạy <code>/top10 reload</code>, không cần khởi động lại bot.</i>"
+    ),
 }
 
 
@@ -1331,6 +1415,7 @@ async def hdsd_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/x             — Cấu hình xưởng & vị trí\n"
         "/l &lt;vị_trí&gt;   — Đổi nhanh vị trí cột\n"
         "/n             — Thêm thiết bị thủ công\n"
+        "/top10         — Xem danh sách mẫu máy\n"
         "/cancel        — Huỷ thao tác hiện tại"
     )
     await update.message.reply_text(
@@ -2615,7 +2700,7 @@ async def handle_confirmation(update: Update, context: ContextTypes.DEFAULT_TYPE
 # Helper: send prompt for the current field
 # ─────────────────────────────────────────────
 # ─────────────────────────────────────────────
-# Machine-name suggestions (read from the sheet)
+# Machine-name templates (template tab, then the equipment sheet)
 # ─────────────────────────────────────────────
 #: ``user_data`` key holding the resolved suggestion list for this conversation.
 #:
@@ -2627,24 +2712,39 @@ NAME_SUGGESTIONS_KEY = "name_suggestions"
 
 
 async def _load_name_suggestions(context: ContextTypes.DEFAULT_TYPE) -> list:
-    """Names already in the sheet, most-used first; ``[]`` on any failure.
+    """Machine-name templates, most useful first; ``[]`` on any failure.
 
-    Cached for the conversation so the sheet is read once per `/n` run rather
-    than once per field prompt. A read failure is logged and swallowed: the
-    operator must still be able to type the name by hand.
+    Two sources, in order:
+
+    1. The hand-maintained template tab (``Danh sách các mẫu máy``), read once
+       and cached in RAM — showing the list costs nothing after the first call.
+    2. The names already in the equipment sheet, ranked by how often they are
+       used. This is the fallback for a sheet that has no template tab yet, and
+       it is what the feature did before the tab existed.
+
+    Cached for the conversation so the fallback sheet read happens once per
+    ``/n`` run rather than once per field prompt. A read failure is logged and
+    swallowed: the operator must still be able to type the name by hand.
     """
     cached = context.user_data.get(NAME_SUGGESTIONS_KEY)
     if cached is not None:
         return cached
 
-    from bot.services import name_suggestion_service
+    from bot.services import name_suggestion_service, top_names_service
 
+    suggestions = []
     try:
-        records = await sheet_service.list_equipment()
-        suggestions = name_suggestion_service.collect_name_suggestions(records)
+        suggestions = top_names_service.load_cached()
     except Exception as exc:
-        logging.warning(f"[NAME_SUGGEST] Could not read the sheet: {exc}")
-        suggestions = []
+        logging.warning(f"[NAME_SUGGEST] Could not read the template tab: {exc}")
+
+    if not suggestions:
+        try:
+            records = await sheet_service.list_equipment()
+            suggestions = name_suggestion_service.collect_name_suggestions(records)
+        except Exception as exc:
+            logging.warning(f"[NAME_SUGGEST] Could not read the sheet: {exc}")
+            suggestions = []
 
     context.user_data[NAME_SUGGESTIONS_KEY] = suggestions
     return suggestions
@@ -2701,7 +2801,25 @@ async def handle_name_suggestion_callback(
     context.user_data["kv"] = kv
     _mark_edited(context, "machine_name")
 
+    # Prefill the fields that come with the template. Only Model: Mã MMTB and
+    # Vị trí are unique to each physical machine, and Xưởng is chosen per
+    # machine too, so filling them from a template would be wrong more often
+    # than right.
+    #
+    # A field the operator already typed is never overwritten — the template is
+    # a starting point, not an authority.
+    filled = []
+    model = (suggestion.get("model") or "").strip()
+    if model and not (kv.get("Model") or "").strip():
+        kv["Model"] = model
+        # Without this the column is not in `edited_keys`, so the sheet update
+        # would skip it and the prefilled model would silently not be saved.
+        _mark_edited(context, "Model")
+        filled.append(f"Model: <code>{html.escape(model)}</code>")
+
     note = f"✔️ Đã chọn tên: <code>{html.escape(name)}</code>"
+    if filled:
+        note += "\n📦 Điền sẵn " + " · ".join(filled)
     await query.edit_message_text(note, parse_mode="HTML")
 
     # Return to wherever the operator came from: the menu if they jumped here
@@ -2754,14 +2872,14 @@ async def _ask_next_field(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
             InlineKeyboardButton("↩️ Giữ nguyên", callback_data="edit:keep"),
             InlineKeyboardButton("⏭️ Bỏ qua", callback_data="edit:skip"),
         ]]
-        # "Kh├┤ng c├│ th├┤ng tin" ΓÇö blank the field on purpose. OCR sometimes reads
+        # "Không có thông tin" — blank the field on purpose. OCR sometimes reads
         # a value that is not on the plate at all, and the operator needs a way
         # to say "this field is genuinely unknown" instead of keeping a wrong
         # value or retyping the row later.
         if key in CLEARABLE_FIELDS:
             keyboard.append([
                 InlineKeyboardButton(
-                    "≡ƒÜ½ Kh├┤ng c├│ th├┤ng tin", callback_data=CB_FIELD_CLEAR
+                    "🚫 Không có thông tin", callback_data=CB_FIELD_CLEAR
                 )
             ])
         if picker_allowed:
@@ -3002,7 +3120,7 @@ async def _prompt_field(
                 len(rows) - 1,
                 [
                     InlineKeyboardButton(
-                        "≡ƒÜ½ Kh├┤ng c├│ th├┤ng tin", callback_data=CB_FIELD_CLEAR
+                        "🚫 Không có thông tin", callback_data=CB_FIELD_CLEAR
                     )
                 ],
             )
@@ -3228,7 +3346,7 @@ async def handle_status_callback(update: Update, context: ContextTypes.DEFAULT_T
 
 
 async def handle_field_clear_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """≡ƒÜ½ Kh├┤ng c├│ th├┤ng tin ΓÇö blank one field on purpose.
+    """🚫 Không có thông tin — blank one field on purpose.
 
     OCR reads what is printed, not what is true: a reflection can look like a
     model number and a smudged line like a workshop. Without this button the
@@ -3236,7 +3354,7 @@ async def handle_field_clear_callback(update: Update, context: ContextTypes.DEFA
     row later, so the sheet slowly filled with plausible-looking nonsense.
 
     The field is set to an empty string and marked edited, which is what makes
-    the sheet update write an empty cell over the old value. M├ú MMTB is not
+    the sheet update write an empty cell over the old value. Mã MMTB is not
     clearable (see :data:`CLEARABLE_FIELDS`): a blank code breaks the duplicate
     check and the QR lookup, and a machine with no plate already has its own
     phrase.
@@ -3252,7 +3370,7 @@ async def handle_field_clear_callback(update: Update, context: ContextTypes.DEFA
 
     if not isinstance(idx, int) or not 0 <= idx < len(FIELDS):
         await query.edit_message_text(
-            "ΓÜá∩╕Å Kh├┤ng x├íc ─æß╗ïnh ─æ╞░ß╗úc tr╞░ß╗¥ng cß║ºn sß╗¡a. D├╣ng /f ─æß╗â mß╗ƒ lß║íi.",
+            "⚠️ Không xác định được trường cần sửa. Dùng /f để mở lại.",
             parse_mode="HTML",
         )
         return ConversationHandler.END
@@ -3265,7 +3383,7 @@ async def handle_field_clear_callback(update: Update, context: ContextTypes.DEFA
         # value. Re-ask instead of writing something invalid.
         logging.info(f"[FIELD_CLEAR] Refusing to clear {key!r}")
         await query.edit_message_text(
-            f"ΓÜá∩╕Å Kh├┤ng thß╗â ─æß╗â trß╗æng <b>{label}</b>. Vui l├▓ng chß╗ìn gi├í trß╗ï kh├íc.",
+            f"⚠️ Không thể để trống <b>{label}</b>. Vui lòng chọn giá trị khác.",
             parse_mode="HTML",
         )
         return EDIT_FIELD
@@ -3276,7 +3394,7 @@ async def handle_field_clear_callback(update: Update, context: ContextTypes.DEFA
     # the row already had, and "cleared" must not be confused with "untouched".
     _mark_edited(context, key)
 
-    note = f"≡ƒÜ½ <b>{label}</b>: ─æß╗â trß╗æng (kh├┤ng c├│ th├┤ng tin)"
+    note = f"🚫 <b>{label}</b>: để trống (không có thông tin)"
     await query.edit_message_text(note, parse_mode="HTML")
 
     if context.user_data.get("picker_index") is not None:
@@ -4496,7 +4614,7 @@ conv_handler = ConversationHandler(
             CallbackQueryHandler(handle_status_callback,    pattern="^status:"),
             CallbackQueryHandler(handle_edit_keep_callback, pattern="^edit:keep"),
             CallbackQueryHandler(handle_edit_skip_callback, pattern="^edit:skip"),
-            # "≡ƒÜ½ Kh├┤ng c├│ th├┤ng tin" ΓÇö blank the field on purpose.
+            # "🚫 Không có thông tin" — blank the field on purpose.
             CallbackQueryHandler(handle_field_clear_callback, pattern=f"^{CB_FIELD_CLEAR}$"),
             CallbackQueryHandler(handle_pick_callback,      pattern=f"^{CB_PICK_PREFIX}"),
             # Name suggestions are shown from this state too (see
@@ -4518,7 +4636,7 @@ conv_handler = ConversationHandler(
             CallbackQueryHandler(handle_name_suggestion_callback, pattern="^name:"),
             # ...and for the "no plate" button on the Mã MMTB prompt.
             CallbackQueryHandler(handle_mmtb_warn_callback, pattern=f"^{CB_MMTB_BLANK}$"),
-            # The "≡ƒÜ½ Kh├┤ng c├│ th├┤ng tin" button is shown from this state too
+            # The "🚫 Không có thông tin" button is shown from this state too
             # (see `_prompt_field`); without this line it would be dropped.
             CallbackQueryHandler(handle_field_clear_callback, pattern=f"^{CB_FIELD_CLEAR}$"),
             MessageHandler(filters.TEXT & ~filters.COMMAND, handle_field_input),
@@ -4831,6 +4949,7 @@ BOT_COMMANDS = [
     ("x",       "Cấu hình xưởng / vị trí mặc định"),
     ("qr",      "Xuất QR cho một mã MMTB"),
     ("qrrefresh", "Tạo lại QR trong cột QRCODE (1 máy hoặc toàn bộ)"),
+    ("top10",   "Xem / nạp lại danh sách mẫu máy (dùng khi thêm máy bằng /n)"),
     ("hdsd",    "Hướng dẫn sử dụng"),
     ("cancel",  "Huỷ thao tác đang làm"),
     ("help",    "Trợ giúp"),
@@ -4922,6 +5041,10 @@ if __name__ == "__main__":
         name="qrrefresh_conversation",
     ))
     app.add_handler(CommandHandler("the",    qr_cmd))
+    # Machine-name templates: `/top10` shows the cached list, `/top10 reload`
+    # re-reads the tab. Registered as a plain handler because it never needs to
+    # wait for a follow-up message.
+    app.add_handler(CommandHandler(["top10", "mau", "mẫu"], top10_cmd))
 
     # ── Guide + equipment list ────────────────────────────────────────────────
     # `/hdsd` is the Vietnamese spelling operators actually type; `/huongdan` and
