@@ -232,6 +232,8 @@ CB_SKIP_FIELD      = "edit:skip"
 CB_PICK_PREFIX     = _picker.CB_PICK_PREFIX
 CB_PICK_DONE       = _picker.CB_PICK_DONE
 CB_PICK_RESTART    = _picker.CB_PICK_RESTART
+#: Back to the field list *without* saving — the "đổi ý" escape hatch.
+CB_PICK_MENU       = _picker.CB_PICK_MENU
 # OCR validation warning flow
 CB_MMTB_FORCE_SAVE = "mmtb_warn:force_save"
 CB_MMTB_EDIT       = "mmtb_warn:edit"
@@ -1022,7 +1024,7 @@ async def qrrefresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if code:
         await _run_qrrefresh(update.message, code)
-        return
+        return ConversationHandler.END
 
     keyboard = [
         [InlineKeyboardButton("🔄 Tất cả dòng", callback_data=CB_QRREFRESH_ALL)],
@@ -1040,6 +1042,10 @@ async def qrrefresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode="HTML",
     )
+    # Stay in the conversation so the button press is handled by *this*
+    # conversation — a plain handler's return value is discarded, so the state
+    # would never be stored and the typed code would hit the global fallback.
+    return QRREFRESH_ENTER_CODE
 
 
 async def handle_qrrefresh_scope_callback(
@@ -1205,7 +1211,9 @@ GUIDE_SECTIONS: dict = {
         "+ <b>mã QR</b>.\n\n"
         "<b>📚 Đọc nhiều hình</b> — gom nhiều ảnh rồi đọc một lượt.\n\n"
         "Trong bước kiểm tra bạn có thể bấm <b>📋 Chọn field khác để sửa</b> để "
-        "nhảy thẳng tới đúng trường cần sửa, không phải đi qua hết các trường.\n\n"
+        "nhảy thẳng tới đúng trường cần sửa, không phải đi qua hết các trường.\n"
+        "Đổi ý giữa chừng? Bấm <b>↩️ Quay lại danh sách</b> — bot về menu trường, "
+        "<b>không lưu</b> và không ghi gì vào trường đang mở.\n\n"
         "<b>Ghi chú (cột NOTE)</b> có 3 nút chọn nhanh:\n"
         "• ⛔ Không mã\n• ⏸️ Dừng chờ kế hoạch\n• 🔁 Kiểm tra lại\n"
         "hoặc bấm <b>📝 Nhập ghi chú khác</b> để tự viết."
@@ -1217,7 +1225,9 @@ GUIDE_SECTIONS: dict = {
         "Xưởng → Vị trí → Trạng thái.\n"
         "• Gửi <code>-</code> để bỏ qua một trường.\n"
         "• Bấm <b>📋 Chọn field khác để sửa</b> để nhảy thẳng tới trường cần nhập, "
-        "không phải đi qua hết.\n\n"
+        "không phải đi qua hết.\n"
+        "• Đổi ý? Bấm <b>↩️ Quay lại danh sách</b> — về menu trường, không lưu "
+        "trường đang mở.\n\n"
         f"💡 Máy <b>chưa có tem</b>? Bấm <b>⛔ Máy không có tem</b> — bot lưu "
         f"là <code>{NO_CODE_PLACEHOLDER}</code>. Nhiều máy cùng chưa có mã vẫn "
         f"lưu được (không bị coi là trùng). Khi tìm lại tem, dùng "
@@ -2912,7 +2922,11 @@ async def _prompt_field(
                 [InlineKeyboardButton("🔁 Kiểm tra lại", callback_data=CB_NOTE_REINSPECT)],
                 [InlineKeyboardButton("📝 Nhập ghi chú khác", callback_data=CB_NOTE_WRITE)],
                 [InlineKeyboardButton("🗑️ Xóa ghi chú", callback_data=CB_NOTE_CLEAR)],
-                [InlineKeyboardButton("↩️ Quay lại danh sách", callback_data=CB_PICK_DONE)],
+                # `pick:menu` returns to the list *without* saving; `pick:done`
+                # would jump straight to the save summary, which is not what
+                # "quay lại danh sách" means when the operator changed their
+                # mind about editing this field at all.
+                [InlineKeyboardButton("↩️ Quay lại danh sách", callback_data=CB_PICK_MENU)],
             ]
         )
         text = (
@@ -2935,7 +2949,7 @@ async def _prompt_field(
     if key == "status":
         keyboard = status_keyboard()
         keyboard.append(
-            [InlineKeyboardButton("↩️ Quay lại danh sách", callback_data=CB_PICK_DONE)]
+            [InlineKeyboardButton("↩️ Quay lại danh sách", callback_data=CB_PICK_MENU)]
         )
         markup = InlineKeyboardMarkup(keyboard)
     else:
@@ -2951,7 +2965,7 @@ async def _prompt_field(
                     "Bấm một tên có sẵn bên dưới, hoặc nhập tên mới:"
                 )
         rows.append(
-            [InlineKeyboardButton("↩️ Quay lại danh sách", callback_data=CB_PICK_DONE)]
+            [InlineKeyboardButton("↩️ Quay lại danh sách", callback_data=CB_PICK_MENU)]
         )
         markup = InlineKeyboardMarkup(rows)
 
@@ -2991,6 +3005,10 @@ async def handle_pick_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         return await _show_field_picker(context, query.message.chat_id)
 
     if kind == "menu":
+        # Back to the list without saving. `picker_index` must be cleared, or
+        # the next typed value would be written into the field the operator
+        # just abandoned.
+        context.user_data.pop("picker_index", None)
         return await _show_field_picker(
             context, query.message.chat_id, edit_message=query.edit_message_text
         )
@@ -4769,6 +4787,14 @@ if __name__ == "__main__":
     # way to refresh a row that was edited directly in Google Sheets.
     # `/qrrefresh` with no argument asks for the scope first (whole sheet or one
     # machine), so the picker and the code prompt live in a conversation.
+    #
+    # The picker buttons must be handled *inside* this conversation: a plain
+    # handler's return value is discarded, so a global `CallbackQueryHandler`
+    # answering `qrrefresh:one` would show the prompt but never store
+    # `QRREFRESH_ENTER_CODE` — the operator's next message then matched no
+    # handler and the global fallback replied "Hãy gửi ảnh để bắt đầu".
+    # `allow_reentry` lets the command be re-typed while the conversation is
+    # already waiting for a code.
     app.add_handler(ConversationHandler(
         entry_points=[
             CommandHandler(["qrrefresh", "taoqrcode", "refreshqr"], qrrefresh_cmd),
@@ -4785,13 +4811,8 @@ if __name__ == "__main__":
         },
         fallbacks=[CommandHandler("cancel", cancel)],
         per_message=False,
+        allow_reentry=True,
         name="qrrefresh_conversation",
-    ))
-    # The scope buttons are also reachable outside the conversation (e.g. after
-    # the conversation timed out), so register them globally too: a callback
-    # with no handler in the current state is dropped by Telegram silently.
-    app.add_handler(CallbackQueryHandler(
-        handle_qrrefresh_scope_callback, pattern="^qrrefresh:"
     ))
     app.add_handler(CommandHandler("the",    qr_cmd))
 
