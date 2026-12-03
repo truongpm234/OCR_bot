@@ -387,7 +387,7 @@ def test_label_prints_todays_date_when_the_record_has_none():
 
     values = dict(label_service._label_values(kv))
 
-    assert values["KIỂM TRA"] != label_service.EMPTY_MARK
+    assert values["KIỂM TRA"] != ""
     assert values["KIỂM TRA"] == datetime.now().strftime("%d/%m/%Y")
 
 
@@ -484,8 +484,9 @@ async def test_successful_save_sends_the_label_and_embeds_it(monkeypatch):
     async def _no_duplicate(code):
         return False
 
-    async def _label(context, chat_id, kv, bot_username=""):
+    async def _label(context, chat_id, kv, bot_username="", row_number=None):
         calls["label"] += 1
+        calls["row_number"] = row_number
         return True
 
     monkeypatch.setattr(initbot, "_persist_and_report", _persist)

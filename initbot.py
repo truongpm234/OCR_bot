@@ -1757,11 +1757,33 @@ async def _persist_and_report(
     return inserted
 
 
+def _last_saved_row(inserted: list, kv: dict) -> Optional[int]:
+    """Row number of the record just written, or ``None`` when unknown.
+
+    ``inserted`` is the list of codes the append really wrote, in order, and
+    ``helpers.last_append_rows()`` gives the matching row numbers. A single
+    record therefore maps to the last row of the batch. Anything ambiguous
+    (several records, or a response without ``tableRange``) returns ``None`` so
+    the caller falls back to a code lookup instead of guessing.
+    """
+    try:
+        from app.helpers import last_append_rows
+
+        rows = last_append_rows()
+    except Exception:  # pragma: no cover - helpers always importable in practice
+        return None
+
+    if len(inserted or []) != 1 or len(rows) != 1:
+        return None
+    return rows[0]
+
+
 async def _send_equipment_qr(
     context: ContextTypes.DEFAULT_TYPE,
     chat_id: int,
     kv: dict,
     bot_username: str = "",
+    row_number: Optional[int] = None,
 ) -> bool:
     """Send the printable label (with QR) for one record, and store it in the sheet.
 
@@ -1773,6 +1795,9 @@ async def _send_equipment_qr(
     the sheet shows the card itself instead of only the machine data. That step
     is independent: a Drive/Sheets failure is logged and the Telegram delivery
     still counts as success.
+
+    ``row_number`` is the row the save just appended. Passing it is what keeps
+    two untagged machines (both ``CHƯA CÓ MÃ``) from sharing one label image.
     """
     try:
         if not bot_username:
@@ -1791,7 +1816,7 @@ async def _send_equipment_qr(
             # The buffer was just consumed by Telegram; get the bytes from the
             # image instead of re-rendering, so the sheet shows exactly what the
             # operator was sent.
-            await _embed_label_in_sheet(kv, _label_png_bytes(buffer))
+            await _embed_label_in_sheet(kv, _label_png_bytes(buffer), row_number)
             return True
 
         # Label disabled/unavailable — fall back to the plain QR image.
@@ -1819,12 +1844,20 @@ def _label_png_bytes(buffer) -> bytes:
         return b""
 
 
-async def _embed_label_in_sheet(kv: dict, png_bytes: bytes) -> None:
+async def _embed_label_in_sheet(
+    kv: dict, png_bytes: bytes, row_number: Optional[int] = None
+) -> None:
     """Store the label image inside the record's own row.
 
     The service is an ordinary sync function, so it runs in a worker thread to
     keep the event loop responsive (the Apps Script round-trip can take a
     second or two).
+
+    ``row_number`` is the row the save just appended. It matters for a machine
+    with no plate: every untagged machine shares the code ``CHƯA CÓ MÃ``, so a
+    lookup by code returns the *first* one and would overwrite that machine's
+    image instead of this one's. When the row is unknown the lookup is used as
+    a fallback, which is correct for a real ``B########`` code.
 
     Best-effort by contract: the row is already saved at this point, so nothing
     here may raise. ``LABEL_EMBED_IN_SHEET=false`` turns the feature off without
@@ -1838,21 +1871,25 @@ async def _embed_label_in_sheet(kv: dict, png_bytes: bytes) -> None:
     if not sheet_image_service.EMBED_ENABLED:
         return
 
-    code = _get_kv(kv, "Mã MMTB")
-    if not code:
-        return
+    # Read the code directly: `_get_kv` renders a missing value as "—", which is
+    # truthy and would send a meaningless "—" to the lookup.
+    code = (kv.get("Mã MMTB") or "").strip()
 
     try:
-        found = await sheet_service.lookup_row_by_mmtb(code)
-        row_number = (found or {}).get("row_index")
         if not row_number:
-            logging.warning(f"[EMBED] Row for '{code}' not found; image not embedded.")
+            found = await sheet_service.lookup_row_by_mmtb(code)
+            row_number = (found or {}).get("row_index")
+
+        if not row_number:
+            logging.warning(
+                f"[EMBED] Row for '{code or '(no code)'}' not found; image not embedded."
+            )
             return
 
         status = await asyncio.to_thread(
             sheet_image_service.embed_label_image, png_bytes, row_number, code
         )
-        logging.info(f"[EMBED] '{code}' row {row_number}: {status}")
+        logging.info(f"[EMBED] '{code or '(no code)'}' row {row_number}: {status}")
     except Exception as exc:
         logging.warning(f"[EMBED] Could not embed label for '{code}': {exc}")
 
@@ -2037,7 +2074,11 @@ async def _save_ocr_data(query, context, source: str, force_dup: bool = False):
         )
 
         # QR last, best-effort: a broken QR must never break the save flow.
-        await _send_equipment_qr(context, chat_id, kv)
+        # The row the batch just landed in is passed through so an untagged
+        # machine's label goes into its own row, not the first untagged one.
+        await _send_equipment_qr(
+            context, chat_id, kv, row_number=_last_saved_row(inserted, kv)
+        )
 
     context.user_data.clear()
     return ConversationHandler.END
@@ -3340,8 +3381,11 @@ async def handle_manual_save_confirmation(update: Update, context: ContextTypes.
             parse_mode="HTML",
         )
 
-        # QR last, best-effort.
-        await _send_equipment_qr(context, chat_id, kv)
+        # QR last, best-effort. The row just written is passed through so an
+        # untagged machine's label lands in its own row.
+        await _send_equipment_qr(
+            context, chat_id, kv, row_number=_last_saved_row(inserted, kv)
+        )
 
     context.user_data.clear()
     return ConversationHandler.END

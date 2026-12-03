@@ -888,6 +888,36 @@ def _verify_append_anchor(response: dict, source: str) -> None:
     logger.debug(f"[{source}] append anchored at '{table_range}'.")
 
 
+def _appended_row_numbers(response: dict, count: int) -> List[int]:
+    """1-based row numbers of the ``count`` rows just appended, or ``[]``.
+
+    ``append_rows`` reports ``tableRange`` — the table *after* the append, e.g.
+    ``'Tab'!A1:H42``. Its last row is therefore the last row written, so the
+    batch occupies ``last - count + 1 .. last``. Returns ``[]`` when the
+    response carries no usable range, so callers fall back to a lookup instead
+    of guessing a row and writing an image into the wrong machine.
+    """
+    if not isinstance(response, dict) or count <= 0:
+        return []
+
+    table_range = str(response.get("tableRange") or "").strip()
+    if not table_range:
+        return []
+    if "!" in table_range:
+        table_range = table_range.rsplit("!", 1)[1].strip()
+
+    last_cell = table_range.split(":", 1)[-1]
+    digits = "".join(ch for ch in last_cell if ch.isdigit())
+    if not digits:
+        return []
+
+    last_row = int(digits)
+    first_row = last_row - count + 1
+    if first_row < 2:  # never point at the header row
+        return []
+    return list(range(first_row, last_row + 1))
+
+
 def today_ddmmyyyy() -> str:
     """Today's date as ``dd/mm/yyyy`` in the factory timezone.
 
@@ -1116,6 +1146,12 @@ def ensure_sheet_header(worksheet, source: str = "UNKNOWN") -> List[List[str]]:
     return existing
 
 
+#: Row numbers written by the most recent append, keyed for :func:`last_append_rows`.
+#: A module-level side channel keeps ``append_results_to_sheet_sync``'s return
+#: type (``List[str]``) unchanged for its many existing callers.
+_LAST_APPEND_ROWS: dict = {}
+
+
 def append_results_to_sheet_sync(
     results: List[OCRResult],
     source: str = "UNKNOWN",
@@ -1153,6 +1189,7 @@ def append_results_to_sheet_sync(
 
     inserted_ids: List[str] = []
     skipped_duplicates: List[str] = []
+    appended_rows: List[int] = []
 
     try:
         logger.info(f"[{source}] Opening Google Sheet: '{GOOGLE_SHEETS_NAME}'...")
@@ -1209,6 +1246,7 @@ def append_results_to_sheet_sync(
                 rows_to_insert, table_range=APPEND_TABLE_RANGE
             )
             _verify_append_anchor(response, source)
+            appended_rows = _appended_row_numbers(response, len(rows_to_insert))
             logger.info(
                 f"[{source}] Successfully saved {len(rows_to_insert)} row(s): "
                 f"{[r[MMTB_COL_IDX] for r in rows_to_insert]}"
@@ -1228,7 +1266,24 @@ def append_results_to_sheet_sync(
         )
         raise SheetsWriteError(f"Failed to write to '{GOOGLE_SHEETS_NAME}': {exc}") from exc
 
+    # Remember where the batch landed so the caller can embed each label image
+    # in its *own* row. The return value stays ``List[str]`` for the many
+    # existing callers; this side channel only carries the row numbers.
+    _LAST_APPEND_ROWS.clear()
+    _LAST_APPEND_ROWS.update(
+        {"codes": list(inserted_ids), "rows": appended_rows, "source": source}
+    )
+
     return inserted_ids
+
+
+def last_append_rows() -> List[int]:
+    """Row numbers written by the most recent :func:`append_results_to_sheet_sync`.
+
+    Empty when the response carried no ``tableRange`` (or nothing was written),
+    in which case callers must fall back to a code lookup.
+    """
+    return list(_LAST_APPEND_ROWS.get("rows") or [])
 
 
 async def append_results_to_sheet(
@@ -1250,8 +1305,19 @@ async def append_results_to_sheet(
 
 
 
-def lookup_row_by_mmtb_sync(mmtb_code: str) -> Optional[dict]:
+def lookup_row_by_mmtb_sync(
+    mmtb_code: str,
+    row_hint: Optional[int] = None,
+) -> Optional[dict]:
     """Looks up a row in the Google Sheet by Mã MMTB value (fuzzy/diacritic-insensitive).
+
+    Args:
+        mmtb_code: The asset code to find.
+        row_hint: 1-based row number the caller already knows is the right one
+            (typically the row it just appended). Required for sentinel codes
+            such as ``CHƯA CÓ MÃ``: those legitimately repeat, so a plain scan
+            returns the *first* untagged machine and every later untagged save
+            would overwrite that machine's label image instead of its own.
 
     Returns:
         A dict with:
@@ -1289,17 +1355,39 @@ def lookup_row_by_mmtb_sync(mmtb_code: str) -> Optional[dict]:
             7: "qrcode",
         }
 
+        def _row_to_result(row_num: int, row: List[str]) -> dict:
+            kv = {}
+            for col_idx in range(max(len(row), len(col_to_key))):
+                key = col_to_key.get(col_idx, f"col_{col_idx}")
+                kv[key] = _cell(row, col_idx)
+            return {"row_index": row_num, "kv": kv}
+
+        # A sentinel code (``CHƯA CÓ MÃ``) is shared by every untagged machine, so
+        # scanning for it would always return the first one. When the caller
+        # knows which row it just wrote, trust that row — but still verify the
+        # code matches, so a stale hint can never point at the wrong machine.
+        if row_hint and is_dedup_exempt(mmtb_code):
+            hint_idx = int(row_hint)
+            if 2 <= hint_idx <= len(all_values):
+                hint_row = all_values[hint_idx - 1]
+                if _normalize(_cell(hint_row, MMTB_COL_IDX)) == norm_search:
+                    logger.info(
+                        f"[lookup_row_by_mmtb] Sentinel '{mmtb_code}' resolved to "
+                        f"the caller's row {hint_idx}."
+                    )
+                    return _row_to_result(hint_idx, hint_row)
+                logger.warning(
+                    f"[lookup_row_by_mmtb] Row hint {hint_idx} does not hold "
+                    f"'{mmtb_code}'; falling back to a scan."
+                )
+
         for row_num, row in enumerate(all_values[1:], start=2):  # skip header row
             cell_val = _cell(row, MMTB_COL_IDX)
             if cell_val and _normalize(cell_val) == norm_search:
-                kv = {}
-                for col_idx in range(max(len(row), len(col_to_key))):
-                    key = col_to_key.get(col_idx, f"col_{col_idx}")
-                    kv[key] = _cell(row, col_idx)
                 logger.info(
                     f"[lookup_row_by_mmtb] Found '{mmtb_code}' at row {row_num}."
                 )
-                return {"row_index": row_num, "kv": kv}
+                return _row_to_result(row_num, row)
 
         logger.info(f"[lookup_row_by_mmtb] '{mmtb_code}' not found in sheet.")
         return None

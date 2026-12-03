@@ -103,7 +103,9 @@ LABEL_FIELDS: Tuple[Tuple[str, str], ...] = (
     ("NGÀY KIỂM TRA", "KIỂM TRA"),
 )
 
-EMPTY_MARK = "—"
+# NOTE: there is deliberately no ``EMPTY_MARK`` any more. A blank field used to
+# print ``—``, which the operator had to erase before writing the real value in
+# by hand. A blank field now leaves its cell empty (see ``_label_values``).
 
 
 def _label_enabled() -> bool:
@@ -242,7 +244,13 @@ def _error_level():
 
 
 def _label_values(kv: Optional[Dict[str, Any]]) -> list:
-    """``[(display label, value), ...]`` in label order, blanks as ``—``.
+    """``[(display label, value), ...]`` in label order, blanks as ``""``.
+
+    A blank field is drawn as an **empty cell**, not as ``—``: the card is
+    printed before the machine is fully documented, and the operator fills the
+    missing value in by hand once the plate or the model is known. A dash would
+    have to be erased first, and it also reads as "not applicable" rather than
+    "not recorded yet".
 
     ``NGÀY KIỂM TRA`` is special: the label is rendered from the bot's working
     ``kv``, which only carries the date when the OCR/insert path put it there.
@@ -258,7 +266,7 @@ def _label_values(kv: Optional[Dict[str, Any]]) -> list:
             value = normalize_position(value) or value
         elif key == "NGÀY KIỂM TRA" and not value:
             value = _today_ddmmyyyy()
-        out.append((display, value or EMPTY_MARK))
+        out.append((display, value or ""))
     return out
 
 
@@ -336,7 +344,9 @@ def build_label_image(
     for display, value in values:
         # Wrap long values (machine names are long) instead of clipping them.
         wrapped = _wrap(meas, value, value_font, text_width)
-        rows.append((display, wrapped))
+        # A blank field still occupies one row: the label keeps a visible slot
+        # for it, so the operator can write the value in by hand.
+        rows.append((display, wrapped or [""]))
 
     text_height = int(px * 0.62)        # title
     for _display, wrapped in rows:
@@ -465,13 +475,18 @@ def _load_logo(target_height_px: int):
 
 
 def _wrap(draw, text: str, font, max_width: int) -> list:
-    """Greedy word wrap that also hard-splits words longer than the line."""
+    """Greedy word wrap that also hard-splits words longer than the line.
+
+    An empty value returns ``[]`` — no line at all — so the label leaves that
+    cell blank for the operator to fill in by hand. Returning a placeholder
+    line would print a dash that has to be erased before writing.
+    """
     if not text:
-        return [EMPTY_MARK]
+        return []
 
     words = str(text).split()
     if not words:
-        return [EMPTY_MARK]
+        return []
 
     lines: list = []
     current = ""
@@ -497,7 +512,7 @@ def _wrap(draw, text: str, font, max_width: int) -> list:
     if current:
         lines.append(current)
 
-    return lines or [EMPTY_MARK]
+    return lines
 
 
 def _signature_payload(kv: Optional[Dict[str, Any]], bot_username: str) -> str:

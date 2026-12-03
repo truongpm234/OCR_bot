@@ -46,9 +46,18 @@ class SheetService:
             append_results_to_sheet_sync, results, source, force
         )
 
-    async def lookup_row_by_mmtb(self, mmtb_code: str) -> Optional[dict]:
-        """Runs lookup_row_by_mmtb_sync in a thread pool."""
-        return await asyncio.to_thread(lookup_row_by_mmtb_sync, mmtb_code)
+    async def lookup_row_by_mmtb(
+        self, mmtb_code: str, row_hint: Optional[int] = None
+    ) -> Optional[dict]:
+        """Runs lookup_row_by_mmtb_sync in a thread pool.
+
+        ``row_hint`` is the row the caller just wrote. It is what makes a
+        sentinel code (``CHƯA CÓ MÃ``) resolve to *this* machine instead of the
+        first untagged one in the sheet.
+        """
+        return await asyncio.to_thread(
+            lookup_row_by_mmtb_sync, mmtb_code, row_hint
+        )
 
     async def list_equipment(self) -> List[dict]:
         """Every data row of the sheet, for the ``/list`` command.
