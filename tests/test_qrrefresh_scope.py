@@ -236,3 +236,44 @@ def test_enter_code_state_does_not_collide():
     assert initbot.QRREFRESH_ENTER_CODE not in used
 
 
+def test_main_conversation_routes_the_typed_code():
+    """The reported bug: the code was answered with "Hãy gửi ảnh để bắt đầu".
+
+    `handle_qrrefresh_scope_callback` returns `QRREFRESH_ENTER_CODE`, but PTB
+    keeps one state per conversation *name*. The `/qrrefresh` conversation
+    declares that state; the main `conv_handler` (photo / `/f` / `/n`) did not,
+    so its `check_update` returned `None` for the operator's text and the
+    global `handle_unexpected_text` fallback answered instead.
+
+    Both conversations must accept the state, because either one may be the
+    one holding it when the operator types the code.
+    """
+    from telegram import Chat, Message, Update, User
+
+    user = User(id=1, first_name="T", is_bot=False)
+    chat = Chat(id=1, type="private")
+    message = Message(message_id=1, date=None, chat=chat, from_user=user, text="B22402359")
+    update = Update(update_id=1, message=message)
+
+    key = (1, 1)
+    initbot.conv_handler._conversations[key] = initbot.QRREFRESH_ENTER_CODE
+    try:
+        wanted = initbot.conv_handler.check_update(update)
+    finally:
+        initbot.conv_handler._conversations.pop(key, None)
+
+    assert wanted is not None, "the typed code falls through to the global fallback"
+    assert wanted[2].callback is initbot.handle_qrrefresh_code_input
+
+
+def test_enter_code_state_is_declared_in_both_conversations():
+    """Guards the wiring itself, without needing a live update."""
+    assert initbot.QRREFRESH_ENTER_CODE in initbot.conv_handler.states
+
+    callbacks = [
+        handler.callback
+        for handler in initbot.conv_handler.states[initbot.QRREFRESH_ENTER_CODE]
+    ]
+    assert initbot.handle_qrrefresh_code_input in callbacks
+
+

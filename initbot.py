@@ -4424,6 +4424,23 @@ conv_handler = ConversationHandler(
         DUP_WARN: [
             CallbackQueryHandler(handle_dup_warn_callback, pattern=f"^({CB_DUP_FORCE_SAVE}|{CB_DUP_CANCEL})$"),
         ],
+        # ── /qrrefresh "một máy" state ────────────────────────────────────
+        # `handle_qrrefresh_scope_callback` returns this state, but the state
+        # only exists in the `/qrrefresh` ConversationHandler — and PTB keeps
+        # one state per conversation *name*. The operator's next message is a
+        # plain text code, which that conversation does not accept while it
+        # sits in its entry-point state, so `check_update` returned None and
+        # the text fell through to `handle_unexpected_text` ("Hãy gửi ảnh để
+        # bắt đầu"). Declaring the state here too means whichever conversation
+        # holds it, the code is routed to the same handler.
+        QRREFRESH_ENTER_CODE: [
+            MessageHandler(
+                filters.TEXT & ~filters.COMMAND, handle_qrrefresh_code_input
+            ),
+            CallbackQueryHandler(
+                handle_qrrefresh_scope_callback, pattern="^qrrefresh:"
+            ),
+        ],
     },
     fallbacks=[
         CommandHandler("cancel", cancel),
