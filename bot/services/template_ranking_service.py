@@ -57,8 +57,8 @@ def rank_templates(
 ) -> List[Dict[str, object]]:
     """Count the machine types in ``records``, most frequent first.
 
-    ``records`` is what :func:`bot.services.equipment_list_service.read_equipment_rows`
-    returns: one dict per row with at least ``name`` and ``model``.
+    ``records`` is a list of ``{"name": ..., "model": ...}`` dicts — see
+    :func:`rows_to_records`, which builds them from the sheet's raw values.
 
     Grouping is case- and accent-insensitive (``Máy hàn`` and ``MAY HAN`` are
     the same machine type), but the label keeps the spelling found in the sheet
