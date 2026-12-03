@@ -339,6 +339,25 @@ STATUS_CHOICES: List[Tuple[str, str, str]] = [
 #: callback_data -> Vietnamese value stored in the sheet.
 STATUS_BY_CALLBACK: Dict[str, str] = {cb: value for _l, cb, value in STATUS_CHOICES}
 
+#: "Kh├┤ng c├│ th├┤ng tin" ΓÇö clear one field on purpose.
+#:
+#: OCR sometimes reads a field that is not actually on the plate (a smudged
+#: label, a reflection read as a model number). The operator then has to either
+#: keep a wrong value or retype the whole row later. This button blanks the
+#: field instead, so the cell is left empty and can be filled in by hand
+#: whenever the real value turns up.
+#:
+#: It is deliberately **not** offered for M├ú MMTB: a machine with no plate has
+#: its own phrase (:data:`NO_CODE_PLACEHOLDER`) and a blank code would break the
+#: duplicate check and the QR lookup.
+CB_FIELD_CLEAR = "field:clear"
+
+#: Fields that may be blanked with :data:`CB_FIELD_CLEAR`.
+#:
+#: ``status`` is excluded because it is a picker with its own "Kh├┤ng x├íc ─æß╗ïnh"
+#: choice, and ``M├ú MMTB`` because a blank code is not a valid row.
+CLEARABLE_FIELDS = ("machine_name", "Model", "X╞░ß╗ƒng", "Vß╗ï tr├¡")
+
 
 def status_keyboard(rows: int = 2) -> List[List[InlineKeyboardButton]]:
     """Build the status buttons, ``rows`` per line (last line may be short)."""
@@ -2735,6 +2754,16 @@ async def _ask_next_field(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
             InlineKeyboardButton("↩️ Giữ nguyên", callback_data="edit:keep"),
             InlineKeyboardButton("⏭️ Bỏ qua", callback_data="edit:skip"),
         ]]
+        # "Kh├┤ng c├│ th├┤ng tin" ΓÇö blank the field on purpose. OCR sometimes reads
+        # a value that is not on the plate at all, and the operator needs a way
+        # to say "this field is genuinely unknown" instead of keeping a wrong
+        # value or retyping the row later.
+        if key in CLEARABLE_FIELDS:
+            keyboard.append([
+                InlineKeyboardButton(
+                    "≡ƒÜ½ Kh├┤ng c├│ th├┤ng tin", callback_data=CB_FIELD_CLEAR
+                )
+            ])
         if picker_allowed:
             keyboard += _picker_shortcut_row()
 
@@ -2967,6 +2996,16 @@ async def _prompt_field(
         rows.append(
             [InlineKeyboardButton("↩️ Quay lại danh sách", callback_data=CB_PICK_MENU)]
         )
+        # Same "genuinely unknown" escape hatch as the sequential prompt.
+        if key in CLEARABLE_FIELDS:
+            rows.insert(
+                len(rows) - 1,
+                [
+                    InlineKeyboardButton(
+                        "≡ƒÜ½ Kh├┤ng c├│ th├┤ng tin", callback_data=CB_FIELD_CLEAR
+                    )
+                ],
+            )
         markup = InlineKeyboardMarkup(rows)
 
     if edit_message is not None:
@@ -3184,6 +3223,69 @@ async def handle_status_callback(update: Update, context: ContextTypes.DEFAULT_T
         return await _back_to_picker(context, query.message.chat_id, note)
 
     # Advance to next field
+    context.user_data["field_index"] = idx + 1
+    return await _ask_next_field(context, query.message.chat_id)
+
+
+async def handle_field_clear_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """≡ƒÜ½ Kh├┤ng c├│ th├┤ng tin ΓÇö blank one field on purpose.
+
+    OCR reads what is printed, not what is true: a reflection can look like a
+    model number and a smudged line like a workshop. Without this button the
+    operator's only options were to keep the wrong value or to retype the whole
+    row later, so the sheet slowly filled with plausible-looking nonsense.
+
+    The field is set to an empty string and marked edited, which is what makes
+    the sheet update write an empty cell over the old value. M├ú MMTB is not
+    clearable (see :data:`CLEARABLE_FIELDS`): a blank code breaks the duplicate
+    check and the QR lookup, and a machine with no plate already has its own
+    phrase.
+    """
+    query = update.callback_query
+    await query.answer()
+
+    # The menu's index is authoritative when the operator jumped here from it;
+    # the sequential cursor is only a fallback.
+    idx = context.user_data.get("picker_index")
+    if idx is None:
+        idx = context.user_data.get("field_index", 0)
+
+    if not isinstance(idx, int) or not 0 <= idx < len(FIELDS):
+        await query.edit_message_text(
+            "ΓÜá∩╕Å Kh├┤ng x├íc ─æß╗ïnh ─æ╞░ß╗úc tr╞░ß╗¥ng cß║ºn sß╗¡a. D├╣ng /f ─æß╗â mß╗ƒ lß║íi.",
+            parse_mode="HTML",
+        )
+        return ConversationHandler.END
+
+    kv = context.user_data.setdefault("kv", {})
+    label, key = FIELDS[idx]
+
+    if key not in CLEARABLE_FIELDS:
+        # A stale button from an older message, or a field that must keep a
+        # value. Re-ask instead of writing something invalid.
+        logging.info(f"[FIELD_CLEAR] Refusing to clear {key!r}")
+        await query.edit_message_text(
+            f"ΓÜá∩╕Å Kh├┤ng thß╗â ─æß╗â trß╗æng <b>{label}</b>. Vui l├▓ng chß╗ìn gi├í trß╗ï kh├íc.",
+            parse_mode="HTML",
+        )
+        return EDIT_FIELD
+
+    kv[key] = ""
+    context.user_data["kv"] = kv
+    # Marked edited so the column is written: an untouched field keeps whatever
+    # the row already had, and "cleared" must not be confused with "untouched".
+    _mark_edited(context, key)
+
+    note = f"≡ƒÜ½ <b>{label}</b>: ─æß╗â trß╗æng (kh├┤ng c├│ th├┤ng tin)"
+    await query.edit_message_text(note, parse_mode="HTML")
+
+    if context.user_data.get("picker_index") is not None:
+        return await _back_to_picker(context, query.message.chat_id, note)
+
+    if context.user_data.get("mmtb_single_edit"):
+        context.user_data.pop("mmtb_single_edit", None)
+        return await _show_correction_summary(context, query.message.chat_id)
+
     context.user_data["field_index"] = idx + 1
     return await _ask_next_field(context, query.message.chat_id)
 
@@ -4394,6 +4496,8 @@ conv_handler = ConversationHandler(
             CallbackQueryHandler(handle_status_callback,    pattern="^status:"),
             CallbackQueryHandler(handle_edit_keep_callback, pattern="^edit:keep"),
             CallbackQueryHandler(handle_edit_skip_callback, pattern="^edit:skip"),
+            # "≡ƒÜ½ Kh├┤ng c├│ th├┤ng tin" ΓÇö blank the field on purpose.
+            CallbackQueryHandler(handle_field_clear_callback, pattern=f"^{CB_FIELD_CLEAR}$"),
             CallbackQueryHandler(handle_pick_callback,      pattern=f"^{CB_PICK_PREFIX}"),
             # Name suggestions are shown from this state too (see
             # `_ask_next_field`); without this line the buttons are dropped.
@@ -4414,6 +4518,9 @@ conv_handler = ConversationHandler(
             CallbackQueryHandler(handle_name_suggestion_callback, pattern="^name:"),
             # ...and for the "no plate" button on the Mã MMTB prompt.
             CallbackQueryHandler(handle_mmtb_warn_callback, pattern=f"^{CB_MMTB_BLANK}$"),
+            # The "≡ƒÜ½ Kh├┤ng c├│ th├┤ng tin" button is shown from this state too
+            # (see `_prompt_field`); without this line it would be dropped.
+            CallbackQueryHandler(handle_field_clear_callback, pattern=f"^{CB_FIELD_CLEAR}$"),
             MessageHandler(filters.TEXT & ~filters.COMMAND, handle_field_input),
         ],
         CONFIRM_SAVE: [

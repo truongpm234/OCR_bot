@@ -1,0 +1,200 @@
+"""The "🚫 Không có thông tin" button: blank one field on purpose.
+
+OCR reads what is printed, not what is true — a reflection can look like a
+model number and a smudged line like a workshop. Before this button the
+operator's only options were to keep the wrong value or retype the whole row
+later, so the sheet slowly filled with plausible-looking nonsense.
+
+What these tests protect:
+
+* The field is set to an **empty string** and marked edited, which is what makes
+  the sheet update write an empty cell over the old value.
+* Mã MMTB is **not** clearable: a blank code breaks the duplicate check and the
+  QR lookup, and a machine with no plate already has its own phrase.
+* The button is offered on every clearable field prompt, in both the sequential
+  loop and the field menu.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import initbot  # noqa: E402
+from bot.ui import field_picker as _picker  # noqa: E402
+
+
+class _Message:
+    chat_id = 42
+    message_id = 7
+
+
+class _Query:
+    def __init__(self, data):
+        self.data = data
+        self.message = _Message()
+        self.edits = []
+        self.markups = []
+
+    async def answer(self, *a, **k):
+        return None
+
+    async def edit_message_text(self, text, **kwargs):
+        self.edits.append(text)
+        self.markups.append(kwargs.get("reply_markup"))
+        return self.message
+
+
+class _Update:
+    def __init__(self, query):
+        self.callback_query = query
+        self.message = None
+        self.effective_user = type("U", (), {"id": 1})()
+
+
+async def _noop_send(*a, **k):
+    return None
+
+
+class _Context:
+    def __init__(self, user_data=None):
+        self.user_data = user_data if user_data is not None else {}
+        self.chat_data = {}
+        self.bot = type("B", (), {"send_message": _noop_send})()
+
+
+def _buttons(markup):
+    if markup is None:
+        return []
+    return [
+        (button.text, button.callback_data)
+        for row in markup.inline_keyboard
+        for button in row
+    ]
+
+
+def _open_field(key):
+    """Tap the menu button for ``key`` and return (context, query)."""
+    idx = _picker.field_slot(initbot.PICKER_FIELDS, key)
+    assert idx >= 0, f"{key} is not in the picker"
+    context = _Context({"kv": {}})
+    query = _Query(f"{initbot.CB_PICK_PREFIX}{idx}")
+    asyncio.run(initbot.handle_pick_callback(_Update(query), context))
+    return context, query
+
+
+# ── The button is offered where it makes sense ──────────────────────────────
+@pytest.mark.parametrize("key", ["machine_name", "Model", "Xưởng", "Vị trí"])
+def test_clearable_fields_offer_the_button(key):
+    _context, query = _open_field(key)
+
+    data = [d for _label, d in _buttons(query.markups[-1])]
+    assert initbot.CB_FIELD_CLEAR in data
+
+
+@pytest.mark.parametrize("key", ["Mã MMTB", "status"])
+def test_the_code_and_status_do_not_offer_the_button(key):
+    """A blank code breaks the duplicate check; status has its own picker."""
+    _context, query = _open_field(key)
+
+    data = [d for _label, d in _buttons(query.markups[-1])]
+    assert initbot.CB_FIELD_CLEAR not in data
+
+
+def test_the_button_label_says_what_it_does():
+    _context, query = _open_field("Model")
+
+    labels = [label for label, d in _buttons(query.markups[-1]) if d == initbot.CB_FIELD_CLEAR]
+    assert labels and "Không có thông tin" in labels[0]
+
+
+# ── What the button does ────────────────────────────────────────────────────
+def test_clearing_blanks_the_field():
+    context = _Context({"kv": {"Model": "WRONG_VALUE"}, "picker_index": 2, "field_index": 2})
+    query = _Query(initbot.CB_FIELD_CLEAR)
+
+    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+
+    assert context.user_data["kv"]["Model"] == ""
+
+
+def test_clearing_marks_the_field_edited():
+    """Otherwise the sheet update skips the column and the old value survives."""
+    context = _Context({"kv": {"Model": "WRONG_VALUE"}, "picker_index": 2, "field_index": 2})
+    query = _Query(initbot.CB_FIELD_CLEAR)
+
+    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+
+    assert "Model" in context.user_data[initbot.EDITED_KEYS]
+
+
+def test_clearing_the_name_works():
+    context = _Context({"kv": {"machine_name": "WRONG"}, "picker_index": 0, "field_index": 0})
+    query = _Query(initbot.CB_FIELD_CLEAR)
+
+    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+
+    assert context.user_data["kv"]["machine_name"] == ""
+    assert "machine_name" in context.user_data[initbot.EDITED_KEYS]
+
+
+def test_clearing_the_position_works():
+    context = _Context({"kv": {"Vị trí": "B6-7"}, "picker_index": 4, "field_index": 4})
+    query = _Query(initbot.CB_FIELD_CLEAR)
+
+    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+
+    assert context.user_data["kv"]["Vị trí"] == ""
+
+
+def test_the_message_says_the_field_is_blank():
+    context = _Context({"kv": {"Model": "WRONG"}, "picker_index": 2, "field_index": 2})
+    query = _Query(initbot.CB_FIELD_CLEAR)
+
+    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+
+    assert "trống" in query.edits[-1]
+
+
+# ── Refusals ────────────────────────────────────────────────────────────────
+def test_the_code_cannot_be_cleared():
+    """A blank Mã MMTB is not a valid row — the sheet has its own phrase."""
+    context = _Context({"kv": {"Mã MMTB": "B22402359"}, "picker_index": 1, "field_index": 1})
+    query = _Query(initbot.CB_FIELD_CLEAR)
+
+    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+
+    assert context.user_data["kv"]["Mã MMTB"] == "B22402359"
+    assert "Mã MMTB" not in context.user_data.get(initbot.EDITED_KEYS, set())
+
+
+def test_an_out_of_range_index_does_not_crash():
+    context = _Context({"kv": {}, "field_index": 99})
+    query = _Query(initbot.CB_FIELD_CLEAR)
+
+    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+
+    assert "Không xác định" in query.edits[-1]
+
+
+# ── The sequential prompt offers it too ─────────────────────────────────────
+def test_the_sequential_prompt_offers_the_button():
+    """`_ask_next_field` is the OCR-review path, not just the menu."""
+    context = _Context({"kv": {}, "field_index": 2})
+    sent = []
+
+    async def _capture(*a, **k):
+        sent.append(k.get("reply_markup"))
+        return None
+
+    context.bot = type("B", (), {"send_message": _capture})()
+
+    asyncio.run(initbot._ask_next_field(context, 42))
+
+    data = [d for _label, d in _buttons(sent[-1])]
+    assert initbot.CB_FIELD_CLEAR in data
