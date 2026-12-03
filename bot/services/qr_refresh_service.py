@@ -31,7 +31,6 @@ from app.helpers import (
     GOOGLE_SHEETS_NAME,
     QR_COL_IDX,
     _cell,
-    _col_letter,
     get_gspread_client,
     get_target_worksheet,
 )
@@ -88,6 +87,17 @@ def build_payload_from_row(row: List[str]) -> str:
     return qr_service.build_qr_payload(row_to_kv(row))
 
 
+def _cell_holds_image(row: List[str]) -> bool:
+    """True when the QRCODE cell already holds an embedded image.
+
+    ``get_all_values()`` returns an **empty string** for a cell that contains a
+    ``CellImage`` — the image is not text, so the API has nothing to report.
+    Without this check every refresh would see "the cell is empty, the payload
+    is not" and rewrite the same rows forever, re-uploading an image each time.
+    """
+    return not _cell(row, QRCODE_COLUMN_INDEX).strip()
+
+
 def plan_refresh(
     rows: Iterable[Tuple[int, List[str]]],
     *,
@@ -101,9 +111,14 @@ def plan_refresh(
 
         {"row": 5, "code": "B22402081", "payload": "MMTB|...", "changed": True}
 
-    ``changed`` is False when the cell already holds the right value, so a
-    refresh over the whole sheet reports "already up to date" instead of
-    rewriting every row and burning the API quota.
+    ``changed`` is False only when the cell already holds an **image**, because
+    the image is rendered from the row's own data and cannot go stale on its
+    own. Everything else is rewritten:
+
+    * an empty cell — no QR at all yet;
+    * a cell holding the old ``MMTB|...`` text — the bug this fixes, even when
+      that text happens to equal the freshly built payload;
+    * a cell holding some other text — a stale payload from an older edit.
     """
     from bot.services import qr_service
 
@@ -122,13 +137,14 @@ def plan_refresh(
             continue
 
         payload = qr_service.build_qr_payload(kv)
-        current = _cell(row, QRCODE_COLUMN_INDEX).strip()
         plan.append(
             {
                 "row": row_number,
                 "code": code,
                 "payload": payload,
-                "changed": current != payload,
+                # Only an image cell is up to date. Text — even text that
+                # matches the payload exactly — must become an image.
+                "changed": not _cell_holds_image(row),
             }
         )
 
@@ -164,8 +180,31 @@ def _read_rows() -> List[Tuple[int, List[str]]]:
     ]
 
 
+def _render_label_png(row: List[str]) -> Optional[bytes]:
+    """Render the printable label for a row, or ``None`` when it cannot be built.
+
+    The label is built from the row's **current** values, so the image always
+    matches the sheet — that is the whole point of a refresh.
+    """
+    from bot.services import label_service
+
+    try:
+        buffer = label_service.build_label_image(row_to_kv(row), "")
+        if buffer is None:
+            return None
+        return buffer.getvalue()
+    except Exception as exc:
+        logger.warning(f"[QR_REFRESH] Could not render the label: {exc}")
+        return None
+
+
 def refresh_qr_cells_sync(only_code: Optional[str] = None) -> Dict[str, object]:
     """Rewrite the QRCODE cell of one row (or every row) from current data.
+
+    The cell receives the **label image**, exactly like a normal save does — not
+    the raw ``MMTB|...`` payload. An earlier version of this command wrote the
+    payload text, which turned column H into a wall of pipe-separated text and
+    lost the scannable code.
 
     Returns a summary dict::
 
@@ -198,31 +237,43 @@ def refresh_qr_cells_sync(only_code: Optional[str] = None) -> Dict[str, object]:
     if not plan:
         return summary
 
-    client = get_gspread_client()
-    if not client:
-        summary["error"] = "Không kết nối được Google Sheets (kiểm tra credential)."
+    from bot.services import sheet_image_service
+
+    if not sheet_image_service.EMBED_ENABLED:
+        summary["error"] = (
+            "Tính năng nhúng ảnh vào Sheet đang tắt (LABEL_EMBED_IN_SHEET=false)."
+        )
         return summary
 
-    worksheet = get_target_worksheet(client.open(GOOGLE_SHEETS_NAME))
-    letter = _col_letter(QRCODE_COLUMN_INDEX)
+    # Row number → raw row, so the label is rendered from the same data the
+    # plan was built from.
+    rows_by_number = {number: row for number, row in rows}
 
     for item in plan:
         if not item["changed"]:
             summary["unchanged"] = int(summary["unchanged"]) + 1
             continue
 
-        cell_range = f"{letter}{item['row']}"
-        try:
-            worksheet.update(cell_range, [[item["payload"]]])
-            summary["updated"] = int(summary["updated"]) + 1
-            summary["codes"].append(item["code"])
-            logger.info(
-                f"[QR_REFRESH] {item['code']} row {item['row']} → {cell_range} refreshed"
-            )
-        except Exception as exc:
+        row_number = int(item["row"])
+        code = str(item["code"])
+
+        png = _render_label_png(rows_by_number.get(row_number) or [])
+        if not png:
             summary["failed"] = int(summary["failed"]) + 1
-            logger.error(
-                f"[QR_REFRESH] {item['code']} row {item['row']} failed: {exc}"
-            )
+            logger.error(f"[QR_REFRESH] {code} row {row_number}: label not rendered")
+            continue
+
+        try:
+            status = sheet_image_service.embed_label_image(png, row_number, code)
+        except Exception as exc:  # embed_label_image is best-effort, but be safe
+            status = f"skipped: {exc}"
+
+        if status == "ok":
+            summary["updated"] = int(summary["updated"]) + 1
+            summary["codes"].append(code)
+            logger.info(f"[QR_REFRESH] {code} row {row_number} → label image refreshed")
+        else:
+            summary["failed"] = int(summary["failed"]) + 1
+            logger.error(f"[QR_REFRESH] {code} row {row_number} failed: {status}")
 
     return summary

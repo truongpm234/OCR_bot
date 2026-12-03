@@ -87,9 +87,17 @@ def main():
     check("phát hiện QR cũ", plan and plan[0]["changed"] is True, plan)
 
     up_to_date = list(row)
-    up_to_date[7] = payload
+    # An image cell reads back as "" from get_all_values() — that is the only
+    # state that counts as up to date now.
+    up_to_date[7] = ""
     plan2 = qr.plan_refresh([(2, up_to_date)])
-    check("QR đã đúng -> changed=False", plan2 and plan2[0]["changed"] is False)
+    check("ô đã là ảnh -> changed=False", plan2 and plan2[0]["changed"] is False)
+
+    text_payload = list(row)
+    text_payload[7] = payload
+    plan3 = qr.plan_refresh([(2, text_payload)])
+    check("ô còn text payload -> changed=True (phải chuyển thành ảnh)",
+          plan3 and plan3[0]["changed"] is True)
 
     check("bỏ qua dòng không có mã", qr.plan_refresh([(2, ["X", "", "", "", "", "", "", "", ""])]) == [])
     check(

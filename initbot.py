@@ -267,6 +267,15 @@ NOTE_PRESETS = {
     CB_NOTE_REINSPECT: "Kiểm tra lại",
 }
 
+# /qrrefresh scope picker. The command used to run over the whole sheet the
+# moment it was typed, which is a lot of Apps Script round-trips for an operator
+# who only wanted to fix one machine. It now asks first.
+CB_QRREFRESH_ALL = "qrrefresh:all"
+CB_QRREFRESH_ONE = "qrrefresh:one"
+CB_QRREFRESH_CANCEL = "qrrefresh:cancel"
+#: Conversation state while the operator types the Mã MMTB to refresh.
+QRREFRESH_ENTER_CODE = 91
+
 # Fields to loop through during correction: (display label, key_value dict key)
 FIELDS = [
     ("🏷️ Tên thiết bị", "machine_name"),
@@ -1003,18 +1012,90 @@ async def qrrefresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     machine used to be the only way to refresh it, which is impossible for a row
     someone typed into directly. This command reads the row as it is now and
     rewrites column H only.
+
+    With no argument it **asks for the scope first**: a whole-sheet refresh is
+    one Apps Script round-trip per changed row, which is a lot of waiting for an
+    operator who only wanted to fix one machine. Passing a code skips the
+    question and refreshes just that machine.
     """
     code = (context.args[0].strip() if context.args else "")
 
     if code:
-        await update.message.reply_text(
-            f"🔄 Đang tạo lại QR cho <code>{html.escape(code)}</code>…",
+        await _run_qrrefresh(update.message, code)
+        return
+
+    keyboard = [
+        [InlineKeyboardButton("🔄 Tất cả dòng", callback_data=CB_QRREFRESH_ALL)],
+        [InlineKeyboardButton("🔍 Một máy theo mã MMTB", callback_data=CB_QRREFRESH_ONE)],
+        [InlineKeyboardButton("✖️ Huỷ", callback_data=CB_QRREFRESH_CANCEL)],
+    ]
+
+    await update.message.reply_text(
+        "🔄 <b>Tạo lại QR</b>\n\n"
+        "Chọn phạm vi cần tạo lại:\n\n"
+        "• <b>Tất cả dòng</b> — quét toàn bộ sheet, chỉ ghi lại những dòng có "
+        "dữ liệu thay đổi.\n"
+        "• <b>Một máy</b> — chỉ xử lý đúng máy bạn nhập mã.\n\n"
+        "<i>Cột QRCODE sẽ nhận ảnh thẻ thiết bị, giống như khi lưu bình thường.</i>",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode="HTML",
+    )
+
+
+async def handle_qrrefresh_scope_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    """Scope picker for `/qrrefresh`: whole sheet, one machine, or cancel."""
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+
+    if data == CB_QRREFRESH_CANCEL:
+        await query.edit_message_text("✖️ Đã huỷ tạo lại QR.")
+        return ConversationHandler.END
+
+    if data == CB_QRREFRESH_ONE:
+        await query.edit_message_text(
+            "🔍 Nhập <b>Mã MMTB</b> của máy cần tạo lại QR.\n\n"
+            "<i>Gửi /cancel để huỷ.</i>",
             parse_mode="HTML",
         )
-    else:
+        return QRREFRESH_ENTER_CODE
+
+    # Whole sheet.
+    await query.edit_message_text(
+        "🔄 Đang tạo lại QR cho <b>toàn bộ</b> thiết bị…\n"
+        "<i>(chỉ ghi lại những dòng có dữ liệu thay đổi)</i>",
+        parse_mode="HTML",
+    )
+    await _run_qrrefresh(query.message, "")
+    return ConversationHandler.END
+
+
+async def handle_qrrefresh_code_input(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    """The Mã MMTB typed after choosing "một máy"."""
+    code = (update.message.text or "").strip()
+    if not code:
         await update.message.reply_text(
-            "🔄 Đang tạo lại QR cho <b>toàn bộ</b> thiết bị trong Google Sheets…\n"
-            "<i>(chỉ ghi lại những dòng có dữ liệu thay đổi)</i>",
+            "⚠️ Chưa nhập mã. Gửi Mã MMTB hoặc /cancel để huỷ."
+        )
+        return QRREFRESH_ENTER_CODE
+
+    await _run_qrrefresh(update.message, code)
+    return ConversationHandler.END
+
+
+async def _run_qrrefresh(message, code: str) -> None:
+    """Run the refresh and report the real outcome to ``message``'s chat.
+
+    Shared by the command, the scope picker and the code prompt so all three
+    paths report identically.
+    """
+    if code:
+        await message.reply_text(
+            f"🔄 Đang tạo lại QR cho <code>{html.escape(code)}</code>…",
             parse_mode="HTML",
         )
 
@@ -1022,14 +1103,14 @@ async def qrrefresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         summary = await sheet_service.refresh_qr_cells(code or None)
     except Exception as exc:
         logging.exception("[QR_REFRESH] Command failed")
-        await update.message.reply_text(
+        await message.reply_text(
             f"❌ <b>Không tạo lại được QR</b>\n\n<code>{html.escape(str(exc))}</code>",
             parse_mode="HTML",
         )
         return
 
     if summary.get("error"):
-        await update.message.reply_text(
+        await message.reply_text(
             "❌ <b>Không truy cập được Google Sheets</b>\n\n"
             f"<code>{html.escape(str(summary['error']))}</code>",
             parse_mode="HTML",
@@ -1045,7 +1126,7 @@ async def qrrefresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if code and scanned and not updated and not failed:
         # The code was not found at all — say so instead of "0 updated", which
         # reads like the refresh ran and found nothing to do.
-        await update.message.reply_text(
+        await message.reply_text(
             f"🔍 Không tìm thấy mã <code>{html.escape(code)}</code> trong Google Sheets.",
             parse_mode="HTML",
         )
@@ -1053,7 +1134,7 @@ async def qrrefresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     lines = ["✅ <b>Đã tạo lại QR</b>", ""]
     lines.append(f"📄 Đã đọc: <b>{scanned}</b> dòng")
-    lines.append(f"🔄 Cập nhật: <b>{updated}</b> dòng")
+    lines.append(f"🖼️ Cập nhật: <b>{updated}</b> dòng")
     if unchanged:
         lines.append(f"⏭️ Không đổi: <b>{unchanged}</b> dòng (QR đã đúng)")
     if failed:
@@ -1070,7 +1151,7 @@ async def qrrefresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append("")
         lines.append("<i>Tất cả QR đã khớp với dữ liệu hiện tại — không cần làm gì thêm.</i>")
 
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+    await message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
 # ─────────────────────────────────────────────
@@ -1174,12 +1255,15 @@ GUIDE_SECTIONS: dict = {
         "thường là thấy ngay, <b>không cần mạng</b>.\n"
         "🔗 Dòng 2 là link mở bot để tra cứu dữ liệu <b>mới nhất</b> trên Sheets.\n\n"
         "<b>🔄 Tạo lại QR sau khi sửa dữ liệu</b>\n"
-        "<code>/qrrefresh &lt;Mã MMTB&gt;</code> — tạo lại QR cho một máy.\n"
-        "<code>/qrrefresh</code> — tạo lại cho <b>toàn bộ</b> sheet.\n\n"
+        "<code>/qrrefresh</code> — bot hỏi phạm vi trước: <b>tất cả dòng</b> "
+        "hoặc <b>một máy</b> theo mã MMTB.\n"
+        "<code>/qrrefresh &lt;Mã MMTB&gt;</code> — tạo lại ngay cho một máy, "
+        "không cần hỏi.\n\n"
         "Mã QR chứa sẵn thông tin máy, nên khi bạn sửa dữ liệu — bằng bot "
         "hoặc sửa tay trực tiếp trong Google Sheets — mã QR cũ sẽ <b>sai</b>. "
-        "Chạy <code>/qrrefresh</code> để bot đọc lại dòng đó và ghi mã mới vào "
-        "cột <b>QRCODE</b>. Bot chỉ ghi những dòng thật sự thay đổi."
+        "Chạy <code>/qrrefresh</code> để bot đọc lại dòng đó và ghi <b>ảnh thẻ "
+        "thiết bị</b> mới vào cột <b>QRCODE</b>. Bot chỉ ghi những dòng thật sự "
+        "thay đổi."
     ),
     "CFG": (
         "⚙️ Cấu hình xưởng & vị trí",
@@ -4666,7 +4750,32 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("qr",     qr_cmd))
     # Rebuild the QRCODE cell (column H) from the row's current data — the only
     # way to refresh a row that was edited directly in Google Sheets.
-    app.add_handler(CommandHandler(["qrrefresh", "taoqrcode", "refreshqr"], qrrefresh_cmd))
+    # `/qrrefresh` with no argument asks for the scope first (whole sheet or one
+    # machine), so the picker and the code prompt live in a conversation.
+    app.add_handler(ConversationHandler(
+        entry_points=[
+            CommandHandler(["qrrefresh", "taoqrcode", "refreshqr"], qrrefresh_cmd),
+        ],
+        states={
+            QRREFRESH_ENTER_CODE: [
+                CallbackQueryHandler(
+                    handle_qrrefresh_scope_callback, pattern="^qrrefresh:"
+                ),
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND, handle_qrrefresh_code_input
+                ),
+            ],
+        },
+        fallbacks=[CommandHandler("cancel", cancel)],
+        per_message=False,
+        name="qrrefresh_conversation",
+    ))
+    # The scope buttons are also reachable outside the conversation (e.g. after
+    # the conversation timed out), so register them globally too: a callback
+    # with no handler in the current state is dropped by Telegram silently.
+    app.add_handler(CallbackQueryHandler(
+        handle_qrrefresh_scope_callback, pattern="^qrrefresh:"
+    ))
     app.add_handler(CommandHandler("the",    qr_cmd))
 
     # ── Guide + equipment list ────────────────────────────────────────────────

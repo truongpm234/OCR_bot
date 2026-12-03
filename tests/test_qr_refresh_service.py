@@ -98,9 +98,15 @@ def test_plan_marks_a_row_whose_qr_is_stale():
     assert plan[0]["changed"] is True
 
 
-def test_plan_marks_an_up_to_date_row_as_unchanged():
+def test_plan_marks_an_image_row_as_unchanged():
+    """An image cell is the only state that counts as up to date.
+
+    ``get_all_values()`` reports an image cell as ``""``, so the row below is
+    exactly what the sheet returns for a row whose label is already embedded.
+    """
     row = _row()
-    row[svc.QRCODE_COLUMN_INDEX] = svc.build_payload_from_row(row)
+    row[svc.QRCODE_COLUMN_INDEX] = ""
+
     plan = svc.plan_refresh([(2, row)])
 
     assert len(plan) == 1
@@ -193,14 +199,19 @@ class _FakeClient:
 
 @pytest.fixture
 def fake_sheet(monkeypatch):
-    """Wire refresh_qr_cells_sync to an in-memory worksheet."""
+    """Wire refresh_qr_cells_sync to an in-memory worksheet.
+
+    The embed step is stubbed: the real one talks to Apps Script / Drive, which
+    a unit test must never do. ``embeds`` records ``(row, code)`` per call so a
+    test can assert *which* row received an image.
+    """
     header = [
         "TÊN MMTB", "Mã MMTB", "MODEL", "XƯỞNG", "VỊ TRÍ",
         "TRẠNG THÁI", "NOTE", "QRCODE", "NGÀY KIỂM TRA",
     ]
     stale = _row(code="B22402081", qrcode="MMTB|OLD")
-    fresh = _row(code="B21600137")
-    fresh[svc.QRCODE_COLUMN_INDEX] = svc.build_payload_from_row(fresh)
+    # A row whose label is already embedded: the API reports the cell as "".
+    fresh = _row(code="B21600137", qrcode="")
 
     worksheet = _FakeWorksheet([header, stale, fresh])
     client = _FakeClient(worksheet)
@@ -208,6 +219,23 @@ def fake_sheet(monkeypatch):
     monkeypatch.setattr(svc, "GOOGLE_SHEETS_ENABLED", True)
     monkeypatch.setattr(svc, "get_gspread_client", lambda: client)
     monkeypatch.setattr(svc, "get_target_worksheet", lambda _ss: worksheet)
+
+    from bot.services import sheet_image_service
+
+    embeds = []
+
+    def _embed(png_bytes, row_number, code="", column_index=None):
+        embeds.append({"row": row_number, "code": code, "png": png_bytes})
+        # Mirror the real sheet: a cell holding a CellImage reads back as "".
+        row = worksheet._values[row_number - 1]
+        while len(row) <= svc.QRCODE_COLUMN_INDEX:
+            row.append("")
+        row[svc.QRCODE_COLUMN_INDEX] = ""
+        return "ok"
+
+    monkeypatch.setattr(sheet_image_service, "EMBED_ENABLED", True)
+    monkeypatch.setattr(sheet_image_service, "embed_label_image", _embed)
+    worksheet.embeds = embeds
     return worksheet
 
 
@@ -221,24 +249,62 @@ def test_refresh_writes_only_the_stale_row(fake_sheet):
     assert summary["codes"] == ["B22402081"]
 
 
-def test_refresh_writes_column_h_only(fake_sheet):
-    """A refresh must never be able to damage operator data in A..G."""
+def test_refresh_embeds_an_image_not_the_payload_text(fake_sheet):
+    """The bug: column H used to receive ``MMTB|...`` as plain text."""
     svc.refresh_qr_cells_sync()
 
-    assert len(fake_sheet.updates) == 1
-    cell_range, values = fake_sheet.updates[0]
-    assert cell_range == "H2"
-    assert values[0][0].startswith("MMTB|")
+    assert len(fake_sheet.embeds) == 1
+    embed = fake_sheet.embeds[0]
+    assert embed["row"] == 2
+    assert embed["code"] == "B22402081"
+    # A real PNG, not a string.
+    assert embed["png"][:8] == b"\x89PNG\r\n\x1a\n"
+    assert fake_sheet.updates == [], "no text may be written to the cell"
 
 
 def test_refresh_with_no_changes_writes_nothing(fake_sheet):
     svc.refresh_qr_cells_sync()            # first pass fixes the stale row
-    fake_sheet.updates.clear()
+    fake_sheet.embeds.clear()
 
     summary = svc.refresh_qr_cells_sync()  # second pass: nothing to do
 
     assert summary["updated"] == 0
-    assert fake_sheet.updates == []
+    assert fake_sheet.embeds == []
+
+
+def test_an_image_cell_counts_as_up_to_date():
+    """``get_all_values()`` returns "" for an image cell — not a stale cell."""
+    header = ["TÊN MMTB", "Mã MMTB", "MODEL", "XƯỞNG", "VỊ TRÍ",
+              "TRẠNG THÁI", "NOTE", "QRCODE", "NGÀY KIỂM TRA"]
+    image_row = _row(code="B22402081", qrcode="")
+
+    plan = svc.plan_refresh([(2, image_row)])
+
+    assert plan[0]["changed"] is False
+
+
+def test_a_text_cell_is_still_stale():
+    """The old text payload must be migrated to an image."""
+    text_row = _row(code="B22402081", qrcode="MMTB|MÁY HÀN|B22402081|—|—|—|—|02/12/2026")
+
+    plan = svc.plan_refresh([(2, text_row)])
+
+    assert plan[0]["changed"] is True
+
+
+def test_text_identical_to_the_payload_is_still_stale():
+    """The exact bug: the cell held text that *equalled* the payload.
+
+    Comparing text alone called that row "unchanged", so `/qrrefresh` skipped it
+    and column H stayed a wall of pipe-separated text forever. Only an image
+    cell may count as up to date.
+    """
+    row = _row(code="B22402081")
+    row[svc.QRCODE_COLUMN_INDEX] = svc.build_payload_from_row(row)
+
+    plan = svc.plan_refresh([(2, row)])
+
+    assert plan[0]["changed"] is True
 
 
 def test_refresh_reports_a_read_failure_instead_of_raising(monkeypatch):
@@ -264,18 +330,19 @@ def test_refresh_reports_sheets_disabled(monkeypatch):
     assert "disabled" in summary["error"].lower()
 
 
-def test_one_failed_write_does_not_abort_the_rest(fake_sheet):
+def test_one_failed_write_does_not_abort_the_rest(fake_sheet, monkeypatch):
     """A single bad row must not stop a whole-sheet refresh."""
-    calls = {"n": 0}
-    original = fake_sheet.update
+    from bot.services import sheet_image_service
 
-    def _flaky(cell_range, values):
+    calls = {"n": 0}
+
+    def _flaky(png_bytes, row_number, code="", column_index=None):
         calls["n"] += 1
         if calls["n"] == 1:
-            raise RuntimeError("quota exceeded")
-        return original(cell_range, values)
+            return "skipped: quota exceeded"
+        return "ok"
 
-    fake_sheet.update = _flaky
+    monkeypatch.setattr(sheet_image_service, "embed_label_image", _flaky)
 
     # Two stale rows so the second write can still succeed.
     header = fake_sheet.get_all_values()[0]
@@ -289,3 +356,16 @@ def test_one_failed_write_does_not_abort_the_rest(fake_sheet):
 
     assert summary["failed"] == 1
     assert summary["updated"] == 1
+
+
+def test_refresh_reports_when_embedding_is_disabled(fake_sheet, monkeypatch):
+    """Without the embed feature there is no way to put an image in the cell."""
+    from bot.services import sheet_image_service
+
+    monkeypatch.setattr(sheet_image_service, "EMBED_ENABLED", False)
+
+    summary = svc.refresh_qr_cells_sync()
+
+    assert summary["error"]
+    assert summary["updated"] == 0
+    assert fake_sheet.embeds == []
