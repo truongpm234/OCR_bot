@@ -347,16 +347,17 @@ STATUS_BY_CALLBACK: Dict[str, str] = {cb: value for _l, cb, value in STATUS_CHOI
 #: field instead, so the cell is left empty and can be filled in by hand
 #: whenever the real value turns up.
 #:
-#: It is deliberately **not** offered for Mã MMTB: a machine with no plate has
-#: its own phrase (:data:`NO_CODE_PLACEHOLDER`) and a blank code would break the
-#: duplicate check and the QR lookup.
+#: Mã MMTB is clearable too, but it is **not** blanked: a machine with no plate
+#: gets :data:`NO_CODE_PLACEHOLDER` instead. An empty column B is
+#: indistinguishable from a half-finished row, and the phrase is already exempt
+#: from the duplicate check and from the QR deep link.
 CB_FIELD_CLEAR = "field:clear"
 
-#: Fields that may be blanked with :data:`CB_FIELD_CLEAR`.
+#: Fields that may be cleared with :data:`CB_FIELD_CLEAR`.
 #:
 #: ``status`` is excluded because it is a picker with its own "Không xác định"
-#: choice, and ``Mã MMTB`` because a blank code is not a valid row.
-CLEARABLE_FIELDS = ("machine_name", "Model", "Xưởng", "Vị trí")
+#: choice, so a second "unknown" button would just be a duplicate.
+CLEARABLE_FIELDS = ("machine_name", "Mã MMTB", "Model", "Xưởng", "Vị trí")
 
 
 def status_keyboard(rows: int = 2) -> List[List[InlineKeyboardButton]]:
@@ -1311,7 +1312,9 @@ GUIDE_SECTIONS: dict = {
         "và model — xem mục <b>📋 Danh sách mẫu máy</b>.\n\n"
         "🚫 <b>Không có thông tin</b>: OCR đọc sai một trường (hoặc đọc ra thứ "
         "không có trên tem)? Bấm nút này để <b>để trống</b> trường đó — ô trong "
-        "Sheets sẽ trống và bạn điền tay sau. Không áp dụng cho Mã MMTB.\n\n"
+        "Sheets sẽ trống và bạn điền tay sau. Riêng <b>Mã MMTB</b> thì bot lưu "
+        f"là <code>{NO_CODE_PLACEHOLDER}</code> (ô trống ở cột mã khó phân biệt "
+        "với dòng nhập dở).\n\n"
         f"💡 Máy <b>chưa có tem</b>? Bấm <b>⛔ Máy không có tem</b> — bot lưu "
         f"là <code>{NO_CODE_PLACEHOLDER}</code>. Nhiều máy cùng chưa có mã vẫn "
         f"lưu được (không bị coi là trùng). Khi tìm lại tem, dùng "
@@ -2872,11 +2875,16 @@ async def _ask_next_field(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
             InlineKeyboardButton("↩️ Giữ nguyên", callback_data="edit:keep"),
             InlineKeyboardButton("⏭️ Bỏ qua", callback_data="edit:skip"),
         ]]
-        # "Không có thông tin" — blank the field on purpose. OCR sometimes reads
+        # "Không có thông tin" — clear the field on purpose. OCR sometimes reads
         # a value that is not on the plate at all, and the operator needs a way
         # to say "this field is genuinely unknown" instead of keeping a wrong
         # value or retyping the row later.
-        if key in CLEARABLE_FIELDS:
+        #
+        # Mã MMTB is skipped here when the "no plate" button below is about to
+        # be shown: both buttons mean the same thing for that field, and two
+        # buttons that write CHƯA CÓ MÃ would just be a duplicate.
+        show_no_plate = key == "Mã MMTB" and context.user_data.get("is_manual_add")
+        if key in CLEARABLE_FIELDS and not show_no_plate:
             keyboard.append([
                 InlineKeyboardButton(
                     "🚫 Không có thông tin", callback_data=CB_FIELD_CLEAR
@@ -3346,18 +3354,18 @@ async def handle_status_callback(update: Update, context: ContextTypes.DEFAULT_T
 
 
 async def handle_field_clear_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """🚫 Không có thông tin — blank one field on purpose.
+    """🚫 Không có thông tin — clear one field on purpose.
 
     OCR reads what is printed, not what is true: a reflection can look like a
     model number and a smudged line like a workshop. Without this button the
     operator's only options were to keep the wrong value or to retype the whole
     row later, so the sheet slowly filled with plausible-looking nonsense.
 
-    The field is set to an empty string and marked edited, which is what makes
-    the sheet update write an empty cell over the old value. Mã MMTB is not
-    clearable (see :data:`CLEARABLE_FIELDS`): a blank code breaks the duplicate
-    check and the QR lookup, and a machine with no plate already has its own
-    phrase.
+    Most fields are set to an empty string, which is what makes the sheet update
+    write an empty cell over the old value. **Mã MMTB is the exception**: it
+    gets :data:`NO_CODE_PLACEHOLDER` instead, because an empty column B cannot
+    be told apart from a half-finished row, and the phrase is already exempt
+    from the duplicate check and from the QR deep link.
     """
     query = update.callback_query
     await query.answer()
@@ -3388,13 +3396,24 @@ async def handle_field_clear_callback(update: Update, context: ContextTypes.DEFA
         )
         return EDIT_FIELD
 
-    kv[key] = ""
+    if key == "Mã MMTB":
+        # A machine with no plate is a normal case on the shop floor. The
+        # sheet's own phrase keeps the row readable and is already exempt from
+        # the duplicate check, so several untagged machines can coexist.
+        kv[key] = NO_CODE_PLACEHOLDER
+        note = (
+            f"🚫 <b>{label}</b>: không có mã — sẽ lưu là "
+            f"<code>{NO_CODE_PLACEHOLDER}</code>"
+        )
+    else:
+        kv[key] = ""
+        note = f"🚫 <b>{label}</b>: để trống (không có thông tin)"
+
     context.user_data["kv"] = kv
     # Marked edited so the column is written: an untouched field keeps whatever
     # the row already had, and "cleared" must not be confused with "untouched".
     _mark_edited(context, key)
 
-    note = f"🚫 <b>{label}</b>: để trống (không có thông tin)"
     await query.edit_message_text(note, parse_mode="HTML")
 
     if context.user_data.get("picker_index") is not None:

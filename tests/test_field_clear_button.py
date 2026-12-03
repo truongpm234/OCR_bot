@@ -89,7 +89,7 @@ def _open_field(key):
 
 
 # ── The button is offered where it makes sense ──────────────────────────────
-@pytest.mark.parametrize("key", ["machine_name", "Model", "Xưởng", "Vị trí"])
+@pytest.mark.parametrize("key", ["machine_name", "Mã MMTB", "Model", "Xưởng", "Vị trí"])
 def test_clearable_fields_offer_the_button(key):
     _context, query = _open_field(key)
 
@@ -97,10 +97,9 @@ def test_clearable_fields_offer_the_button(key):
     assert initbot.CB_FIELD_CLEAR in data
 
 
-@pytest.mark.parametrize("key", ["Mã MMTB", "status"])
-def test_the_code_and_status_do_not_offer_the_button(key):
-    """A blank code breaks the duplicate check; status has its own picker."""
-    _context, query = _open_field(key)
+def test_status_does_not_offer_the_button():
+    """Status has its own "Không xác định" choice, so a second one is noise."""
+    _context, query = _open_field("status")
 
     data = [d for _label, d in _buttons(query.markups[-1])]
     assert initbot.CB_FIELD_CLEAR not in data
@@ -161,16 +160,68 @@ def test_the_message_says_the_field_is_blank():
     assert "trống" in query.edits[-1]
 
 
-# ── Refusals ────────────────────────────────────────────────────────────────
-def test_the_code_cannot_be_cleared():
-    """A blank Mã MMTB is not a valid row — the sheet has its own phrase."""
+# ── Mã MMTB: cleared to the sheet's own phrase, not to an empty cell ────────
+def test_the_code_is_cleared_to_the_no_code_phrase():
+    """An empty column B cannot be told apart from a half-finished row."""
     context = _Context({"kv": {"Mã MMTB": "B22402359"}, "picker_index": 1, "field_index": 1})
     query = _Query(initbot.CB_FIELD_CLEAR)
 
     asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
 
-    assert context.user_data["kv"]["Mã MMTB"] == "B22402359"
-    assert "Mã MMTB" not in context.user_data.get(initbot.EDITED_KEYS, set())
+    assert context.user_data["kv"]["Mã MMTB"] == initbot.NO_CODE_PLACEHOLDER
+
+
+def test_clearing_the_code_marks_it_edited():
+    context = _Context({"kv": {"Mã MMTB": "B22402359"}, "picker_index": 1, "field_index": 1})
+    query = _Query(initbot.CB_FIELD_CLEAR)
+
+    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+
+    assert "Mã MMTB" in context.user_data[initbot.EDITED_KEYS]
+
+
+def test_the_code_message_names_the_phrase_that_will_be_saved():
+    context = _Context({"kv": {"Mã MMTB": "B22402359"}, "picker_index": 1, "field_index": 1})
+    query = _Query(initbot.CB_FIELD_CLEAR)
+
+    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+
+    assert initbot.NO_CODE_PLACEHOLDER in query.edits[-1]
+
+
+def test_the_no_plate_button_replaces_the_clear_button_in_manual_add():
+    """Two buttons that both write CHƯA CÓ MÃ would just be a duplicate."""
+    context = _Context({"kv": {}, "field_index": 1, "is_manual_add": True})
+    sent = []
+
+    async def _capture(*a, **k):
+        sent.append(k.get("reply_markup"))
+        return None
+
+    context.bot = type("B", (), {"send_message": _capture})()
+
+    asyncio.run(initbot._ask_next_field(context, 42))
+
+    data = [d for _label, d in _buttons(sent[-1])]
+    assert initbot.CB_MMTB_BLANK in data
+    assert initbot.CB_FIELD_CLEAR not in data
+
+
+def test_the_clear_button_is_offered_for_the_code_outside_manual_add():
+    """In the /f edit flow there is no "no plate" button, so this one shows."""
+    context = _Context({"kv": {}, "field_index": 1})
+    sent = []
+
+    async def _capture(*a, **k):
+        sent.append(k.get("reply_markup"))
+        return None
+
+    context.bot = type("B", (), {"send_message": _capture})()
+
+    asyncio.run(initbot._ask_next_field(context, 42))
+
+    data = [d for _label, d in _buttons(sent[-1])]
+    assert initbot.CB_FIELD_CLEAR in data
 
 
 def test_an_out_of_range_index_does_not_crash():
