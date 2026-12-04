@@ -5097,7 +5097,12 @@ if __name__ == "__main__":
     # Machine-name templates: `/top10` shows the cached list, `/top10 reload`
     # re-reads the tab. Registered as a plain handler because it never needs to
     # wait for a follow-up message.
-    app.add_handler(CommandHandler(["top10", "mau", "mẫu"], top10_cmd))
+    #
+    # Only ASCII aliases: Telegram rejects a command name outside `[a-z0-9_]`,
+    # and `CommandHandler` raises at import time — which crashed the whole bot
+    # on startup when `/mẫu` was registered. `/mau` is the unaccented spelling
+    # operators type anyway.
+    app.add_handler(CommandHandler(["top10", "mau"], top10_cmd))
 
     # ── Guide + equipment list ────────────────────────────────────────────────
     # `/hdsd` is the Vietnamese spelling operators actually type; `/huongdan` and

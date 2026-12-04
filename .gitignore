@@ -40,6 +40,8 @@ scratch/qr_out/
 # Generated template ranking (see scratch/export_top_templates.py)
 scratch/top_templates.xlsx
 scratch/top_templates.csv
+# Excel lock file left behind while the generated sheet is open
+scratch/~$*
 
 # One-off debug dumps and scratch notes - not part of the product
 scratch/*.txt
