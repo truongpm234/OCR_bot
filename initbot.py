@@ -1976,7 +1976,7 @@ def _last_saved_row(inserted: list, kv: dict) -> Optional[int]:
     ``inserted`` is the list of codes the append really wrote, in order, and
     ``helpers.last_append_rows()`` gives the matching row numbers. A single
     record therefore maps to the last row of the batch. Anything ambiguous
-    (several records, or a response without ``tableRange``) returns ``None`` so
+    (several records, or a response without a usable range) returns ``None`` so
     the caller falls back to a code lookup instead of guessing.
 
     **Read this immediately after the append.** ``_LAST_APPEND_ROWS`` is a

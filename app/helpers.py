@@ -857,9 +857,13 @@ APPEND_TABLE_RANGE = f"A1:{_col_letter(SHEET_COLUMN_COUNT - 1)}1"
 def _verify_append_anchor(response: dict, source: str) -> None:
     """Raise if Google appended to a table that does not start at column A.
 
-    The response carries ``tableRange`` — the range the API decided to append
-    *after*. A mismatch means the row landed in the wrong columns while the
+    The response carries ``tableRange`` — the table the API found *before*
+    appending. A mismatch means the row landed in the wrong columns while the
     request still succeeded, which is exactly the failure this guards against.
+
+    Only the starting column matters here, so this check is unaffected by the
+    ``tableRange`` / ``updates.updatedRange`` distinction that
+    :func:`_appended_row_numbers` has to make.
     """
     table_range = ""
     if isinstance(response, dict):
@@ -891,29 +895,66 @@ def _verify_append_anchor(response: dict, source: str) -> None:
 def _appended_row_numbers(response: dict, count: int) -> List[int]:
     """1-based row numbers of the ``count`` rows just appended, or ``[]``.
 
-    ``append_rows`` reports ``tableRange`` — the table *after* the append, e.g.
-    ``'Tab'!A1:H42``. Its last row is therefore the last row written, so the
-    batch occupies ``last - count + 1 .. last``. Returns ``[]`` when the
-    response carries no usable range, so callers fall back to a lookup instead
-    of guessing a row and writing an image into the wrong machine.
+    ``append_rows`` returns **two** ranges and they are not the same thing:
+
+    * ``tableRange`` — the table *before* the append, e.g. ``'Tab'!A1:I123``.
+      Its last row is the last row that already existed.
+    * ``updates.updatedRange`` — the cells that were actually written, e.g.
+      ``'Tab'!A124:I124``.
+
+    Reading ``tableRange`` therefore points one row too high: the image for a
+    new machine landed on the *previous* machine's row, which is why the sheet
+    showed a plain link until the next save "pushed" it into place. The
+    ``updatedRange`` is the authoritative answer.
+
+    ``tableRange`` is still used as a fallback for a response that carries no
+    ``updates`` block, but its last row is then treated as the last row
+    *written* only when it is consistent with ``count``.
+
+    Returns ``[]`` when neither range is usable, so callers fall back to a
+    lookup instead of guessing a row and writing an image into the wrong
+    machine.
     """
     if not isinstance(response, dict) or count <= 0:
         return []
 
+    def _rows_from(range_text: str) -> List[int]:
+        text = str(range_text or "").strip()
+        if not text:
+            return []
+        if "!" in text:
+            text = text.rsplit("!", 1)[1].strip()
+        last_cell = text.split(":", 1)[-1]
+        digits = "".join(ch for ch in last_cell if ch.isdigit())
+        if not digits:
+            return []
+        last_row = int(digits)
+        first_row = last_row - count + 1
+        if first_row < 2:  # never point at the header row
+            return []
+        return list(range(first_row, last_row + 1))
+
+    # Preferred: the cells the API says it wrote.
+    updates = response.get("updates")
+    if isinstance(updates, dict):
+        rows = _rows_from(updates.get("updatedRange"))
+        if rows:
+            return rows
+
+    # Fallback: `tableRange` describes the table *before* the append, so its
+    # last row is the row just before the new block.
     table_range = str(response.get("tableRange") or "").strip()
     if not table_range:
         return []
     if "!" in table_range:
         table_range = table_range.rsplit("!", 1)[1].strip()
-
     last_cell = table_range.split(":", 1)[-1]
     digits = "".join(ch for ch in last_cell if ch.isdigit())
     if not digits:
         return []
-
-    last_row = int(digits)
+    last_row = int(digits) + count
     first_row = last_row - count + 1
-    if first_row < 2:  # never point at the header row
+    if first_row < 2:
         return []
     return list(range(first_row, last_row + 1))
 
@@ -1280,7 +1321,7 @@ def append_results_to_sheet_sync(
 def last_append_rows() -> List[int]:
     """Row numbers written by the most recent :func:`append_results_to_sheet_sync`.
 
-    Empty when the response carried no ``tableRange`` (or nothing was written),
+    Empty when the response carried no usable range (or nothing was written),
     in which case callers must fall back to a code lookup.
     """
     return list(_LAST_APPEND_ROWS.get("rows") or [])

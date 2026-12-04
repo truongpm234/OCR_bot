@@ -113,10 +113,23 @@ class FakeWorksheet:
         return [list(r) for r in self.rows]
 
     def append_rows(self, rows, table_range=None):
+        """Mimic the real API: `tableRange` is the table *before* the append.
+
+        Google returns ``tableRange`` describing the table it found, and
+        ``updates.updatedRange`` describing the cells it wrote. A fake that
+        returns the post-append range hides the off-by-one that put every label
+        image on the previous machine's row.
+        """
+        before = max(len(self.rows), 1)
+        first_new = before + 1
         for row in rows:
             self.appended.append(list(row))
             self.rows.append(list(row))
-        return {"tableRange": f"A1:H{max(len(self.rows), 1)}"}
+        last_new = len(self.rows)
+        return {
+            "tableRange": f"A1:H{before}",
+            "updates": {"updatedRange": f"A{first_new}:H{last_new}"},
+        }
 
     def add_cols(self, n):
         return {}
