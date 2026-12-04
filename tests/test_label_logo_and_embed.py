@@ -491,24 +491,26 @@ def test_embed_prefers_apps_script_over_drive(monkeypatch):
     monkeypatch.setattr(sis, "APPSCRIPT_URL", "https://script/x/exec")
     monkeypatch.setattr(sis, "APPSCRIPT_SECRET", "s3cret")
 
-    called = {"script": 0, "drive": 0}
+    called = {"script": 0, "upload": 0}
 
     monkeypatch.setattr(
         sis,
         "_post_to_apps_script",
         lambda png, row, code: called.__setitem__("script", called["script"] + 1) or "ok",
     )
+    # The upload is what "touching Drive" means. Building a Sheets client is
+    # not: the cell-format step needs one and never uploads anything.
     monkeypatch.setattr(
         sis,
-        "_build_services",
-        lambda: called.__setitem__("drive", called["drive"] + 1) or (None, None),
+        "_upload_png",
+        lambda *a, **k: called.__setitem__("upload", called["upload"] + 1) or None,
     )
 
     status = sis.embed_label_image(b"\x89PNG", 5, "B1")
 
     assert status == "ok"
     assert called["script"] == 1
-    assert called["drive"] == 0, "Drive must not be contacted when the script works"
+    assert called["upload"] == 0, "Drive must not be contacted when the script works"
 
 
 def test_apps_script_403_html_explains_the_fix(monkeypatch):
@@ -547,21 +549,24 @@ def test_failed_apps_script_does_not_fall_back_to_drive(monkeypatch):
     monkeypatch.setattr(sis, "APPSCRIPT_URL", "https://script/x/exec")
     monkeypatch.setattr(sis, "APPSCRIPT_SECRET", "s3cret")
 
-    called = {"drive": 0}
+    called = {"upload": 0}
 
     monkeypatch.setattr(
         sis, "_post_to_apps_script", lambda png, row, code: "skipped: apps script HTTP 403"
     )
+    # `_build_services` only builds API clients; the upload is what must not
+    # happen. Counting the client build would flag the cell-format step, which
+    # legitimately needs a Sheets client.
     monkeypatch.setattr(
         sis,
-        "_build_services",
-        lambda: called.__setitem__("drive", called["drive"] + 1) or (None, None),
+        "_upload_png",
+        lambda *a, **k: called.__setitem__("upload", called["upload"] + 1) or None,
     )
 
     status = sis.embed_label_image(b"\x89PNG", 5, "B1")
 
     assert status == "skipped: apps script HTTP 403"
-    assert called["drive"] == 0, "Drive must not be attempted when the script is configured"
+    assert called["upload"] == 0, "Drive must not be attempted when the script is configured"
 
 
 def test_drive_is_used_when_apps_script_is_not_configured(monkeypatch):

@@ -159,11 +159,19 @@ class _FakeWorksheet:
     A fake that only records the call would make a second refresh look like it
     still had work to do, which is exactly the behaviour the "no changes" test
     is meant to catch.
+
+    ``image_rows`` holds the rows whose QRCODE cell contains a ``CellImage``.
+    That distinction is the whole point: Google reports an image cell and an
+    empty cell identically through ``get_all_values()`` (both ``""``), so a fake
+    that only stores text cannot tell them apart — and a refresh built on that
+    fake silently skips every row.
     """
 
-    def __init__(self, values):
+    def __init__(self, values, image_rows=()):
         self._values = [list(row) for row in values]
+        self.image_rows = set(image_rows)
         self.updates = []
+        self.spreadsheet = _FakeSpreadsheetRef()
 
     def get_all_values(self):
         return self._values
@@ -179,6 +187,12 @@ class _FakeWorksheet:
         while len(row) <= col_index:
             row.append("")
         row[col_index] = values[0][0]
+
+
+class _FakeSpreadsheetRef:
+    """Just the id, which ``read_qr_cell_states`` needs to address the sheet."""
+
+    id = "fake-spreadsheet-id"
 
 
 class _FakeSpreadsheet:
@@ -204,6 +218,11 @@ def fake_sheet(monkeypatch):
     The embed step is stubbed: the real one talks to Apps Script / Drive, which
     a unit test must never do. ``embeds`` records ``(row, code)`` per call so a
     test can assert *which* row received an image.
+
+    ``read_qr_cell_states`` is stubbed from ``worksheet.image_rows`` so the fake
+    reproduces the one thing that matters: an image cell and an empty cell both
+    read as ``""`` through ``get_all_values()``, and only the grid data tells
+    them apart.
     """
     header = [
         "TÊN MMTB", "Mã MMTB", "MODEL", "XƯỞNG", "VỊ TRÍ",
@@ -213,12 +232,25 @@ def fake_sheet(monkeypatch):
     # A row whose label is already embedded: the API reports the cell as "".
     fresh = _row(code="B21600137", qrcode="")
 
-    worksheet = _FakeWorksheet([header, stale, fresh])
+    worksheet = _FakeWorksheet([header, stale, fresh], image_rows={3})
     client = _FakeClient(worksheet)
 
     monkeypatch.setattr(svc, "GOOGLE_SHEETS_ENABLED", True)
     monkeypatch.setattr(svc, "get_gspread_client", lambda: client)
     monkeypatch.setattr(svc, "get_target_worksheet", lambda _ss: worksheet)
+
+    def _states(_worksheet):
+        states = {}
+        for row_number, row in enumerate(_worksheet._values, start=1):
+            if row_number in _worksheet.image_rows:
+                states[row_number] = svc.QR_CELL_IMAGE
+            elif svc._cell(row, svc.QRCODE_COLUMN_INDEX).strip():
+                states[row_number] = svc.QR_CELL_TEXT
+            else:
+                states[row_number] = svc.QR_CELL_EMPTY
+        return states
+
+    monkeypatch.setattr(svc, "read_qr_cell_states", _states)
 
     from bot.services import sheet_image_service
 
@@ -231,6 +263,7 @@ def fake_sheet(monkeypatch):
         while len(row) <= svc.QRCODE_COLUMN_INDEX:
             row.append("")
         row[svc.QRCODE_COLUMN_INDEX] = ""
+        worksheet.image_rows.add(row_number)
         return "ok"
 
     monkeypatch.setattr(sheet_image_service, "EMBED_ENABLED", True)
@@ -351,6 +384,8 @@ def test_one_failed_write_does_not_abort_the_rest(fake_sheet, monkeypatch):
         _row(code="B1", qrcode="OLD"),
         _row(code="B2", qrcode="OLD"),
     ]
+    # Neither row holds an image yet — the fixture's image row is gone.
+    fake_sheet.image_rows.clear()
 
     summary = svc.refresh_qr_cells_sync()
 

@@ -332,6 +332,96 @@ def _hint_for_status(response: Any) -> str:
     return ""
 
 
+def _prepare_cell_for_image(
+    sheets, spreadsheet_id: str, sheet_id: int, row_number: int, column_index: int
+) -> bool:
+    """Mark the target cell as a hyperlink so it can hold a ``CellImage``.
+
+    ``Range.setValue(CellImage)`` in Apps Script only creates the image when the
+    cell's ``hyperlinkDisplayType`` is already ``LINKED``. On a plain empty cell
+    the call succeeds, stores **nothing**, and the script still answers
+    ``ok: true`` — which is why a refresh reported success while the sheet kept
+    showing an empty cell.
+
+    Verified against a live sheet: setting this format first turns an empty cell
+    into an image cell; skipping it leaves the cell empty.
+
+    Returns ``True`` when the format was applied.
+    """
+    try:
+        sheets.spreadsheets().batchUpdate(
+            spreadsheetId=spreadsheet_id,
+            body={
+                "requests": [
+                    {
+                        "repeatCell": {
+                            "range": {
+                                "sheetId": sheet_id,
+                                "startRowIndex": row_number - 1,
+                                "endRowIndex": row_number,
+                                "startColumnIndex": column_index,
+                                "endColumnIndex": column_index + 1,
+                            },
+                            "cell": {
+                                "userEnteredFormat": {
+                                    "hyperlinkDisplayType": "LINKED"
+                                }
+                            },
+                            "fields": "userEnteredFormat.hyperlinkDisplayType",
+                        }
+                    }
+                ]
+            },
+        ).execute()
+        return True
+    except Exception as exc:
+        logger.warning(
+            f"[EMBED] Could not prepare row {row_number} for an image: {exc}"
+        )
+        return False
+
+
+def _prepare_target_cell(row_number: int, column_index: Optional[int] = None) -> bool:
+    """Resolve the sheet and mark ``row_number``'s cell as a hyperlink cell.
+
+    Thin wrapper around :func:`_prepare_cell_for_image` that looks up the
+    spreadsheet id and sheet id the same way every other write does, so the
+    format lands on the configured tab rather than tab 0.
+
+    Best-effort: a failure is logged and the embed is still attempted, because
+    the cell may already be a hyperlink cell from an earlier save.
+    """
+    try:
+        from app.helpers import (
+            GOOGLE_SHEETS_NAME,
+            get_gspread_client,
+            get_target_worksheet,
+        )
+
+        client = get_gspread_client()
+        if client is None:
+            return False
+
+        worksheet = get_target_worksheet(client.open(GOOGLE_SHEETS_NAME))
+        _, sheets = _build_services()
+        if sheets is None:
+            return False
+
+        col = EMBED_COLUMN_INDEX if column_index is None else column_index
+        return _prepare_cell_for_image(
+            sheets,
+            spreadsheet_id=worksheet.spreadsheet.id,
+            sheet_id=worksheet._properties["sheetId"],
+            row_number=row_number,
+            column_index=col,
+        )
+    except Exception as exc:
+        logger.warning(
+            f"[EMBED] Could not prepare row {row_number} for an image: {exc}"
+        )
+        return False
+
+
 def _post_to_apps_script(png_bytes: bytes, row_number: int, mmtb_code: str) -> str:
     """Send the PNG to the sheet's Apps Script web app.
 
@@ -435,6 +525,12 @@ def embed_label_image(
     # ``storageQuotaExceeded`` 403 on top — hiding the real cause behind a
     # generic "HttpError" and doubling the noise in the log.
     if APPSCRIPT_URL and APPSCRIPT_SECRET:
+        # The cell must already be a hyperlink cell, otherwise Apps Script's
+        # `setValue(CellImage)` stores nothing and still answers ok. Doing it
+        # here keeps the fix in one place and works with the deployment that is
+        # already live — no need to re-publish the script.
+        _prepare_target_cell(row_number, column_index)
+
         status = _post_to_apps_script(png_bytes, row_number, mmtb_code)
         if status == "ok":
             logger.info(

@@ -132,10 +132,32 @@ function doPost(e) {
       .build();
 
     var range = sheet.getRange(row, IMAGE_COLUMN);
+
+    // QUAN TRONG: setValue(image) chi tao duoc CellImage khi o da co dinh dang
+    // hyperlinkDisplayType = LINKED. Tren mot o trong, setValue(image) chay
+    // khong loi nhung luu lai mot o rong -- script van tra ok:true, bot bao
+    // "thanh cong", va nguoi dung thay o trong. Dat dinh dang truoc la buoc
+    // bat buoc, khong phai to diem.
+    range.setFontColor(null);
+    range.setShowHyperlink(false);
+    range.setShowHyperlink(true);
+
     range.setValue(image);
     range.setVerticalAlignment('middle');
 
-    return _json({ ok: true, row: row, column: IMAGE_COLUMN, file_id: file.id });
+    // Doc lai o ngay sau khi ghi de bao cao trang thai that, thay vi tin vao
+    // viec setValue khong nem loi.
+    var after = range.getValue();
+    var hasImage = !!(after && typeof after === 'object' && after.getContentUrl);
+
+    return _json({
+      ok: true,
+      row: row,
+      column: IMAGE_COLUMN,
+      file_id: file.id,
+      url: file.url,
+      cell_has_image: hasImage
+    });
 
   } catch (err) {
     return _json({ ok: false, error: String(err) });

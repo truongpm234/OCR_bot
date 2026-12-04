@@ -28,6 +28,21 @@ bot  ──PNG base64──►  Apps Script  ──upload──►  Drive của 
 > `setImage(blob)` — chỉ có `setSourceUrl(url)`. Nghĩa là bắt buộc phải có một
 > URL công khai; không thể nhét thẳng bytes PNG vào ô. Dùng `setImage()` sẽ
 > báo `TypeError: ... setImage is not a function`.
+>
+> **Điểm quan trọng thứ hai, cũng đã kiểm chứng trên sheet thật:**
+> `Range.setValue(CellImage)` **chỉ tạo được ảnh khi ô đã có định dạng
+> `hyperlinkDisplayType = LINKED`**. Trên một ô trống bình thường, lệnh này
+> chạy **không báo lỗi**, lưu **một ô rỗng**, và script vẫn trả `ok: true` —
+> bot báo "thành công" trong khi người dùng thấy ô trống. Vì vậy bot đặt định
+> dạng đó **trước** khi gọi script (`_prepare_target_cell` trong
+> `bot/services/sheet_image_service.py`), và bản `.gs` cũng gọi
+> `setShowHyperlink(true)` trước `setValue`. Không có bước này thì mọi lần
+> nhúng ảnh vào ô trống đều thất bại trong im lặng.
+>
+> API Sheets v4 **không** có trường `image` trong `ExtendedValue` — gửi
+> `batchUpdate` với `userEnteredValue.image` bị từ chối
+> (`Unknown name "image"`). Vì vậy Apps Script là đường duy nhất, và bước đặt
+> định dạng là bắt buộc.
 
 ## Cài đặt (làm 1 lần, ~5 phút)
 
