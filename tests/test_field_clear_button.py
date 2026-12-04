@@ -189,8 +189,12 @@ def test_the_code_message_names_the_phrase_that_will_be_saved():
     assert initbot.NO_CODE_PLACEHOLDER in query.edits[-1]
 
 
-def test_the_no_plate_button_replaces_the_clear_button_in_manual_add():
-    """Two buttons that both write CHƯA CÓ MÃ would just be a duplicate."""
+def test_the_code_button_is_offered_in_manual_add_and_writes_the_phrase():
+    """One button, one meaning: it writes CHƯA CÓ MÃ, so it is labelled for it.
+
+    The separate ⛔ button that used to sit above this one is gone — two
+    buttons writing the same phrase is worse than one.
+    """
     context = _Context({"kv": {}, "field_index": 1, "is_manual_add": True})
     sent = []
 
@@ -202,9 +206,12 @@ def test_the_no_plate_button_replaces_the_clear_button_in_manual_add():
 
     asyncio.run(initbot._ask_next_field(context, 42))
 
-    data = [d for _label, d in _buttons(sent[-1])]
-    assert initbot.CB_MMTB_BLANK in data
-    assert initbot.CB_FIELD_CLEAR not in data
+    buttons = _buttons(sent[-1])
+    data = [d for _label, d in buttons]
+    assert initbot.CB_FIELD_CLEAR in data
+    assert initbot.CB_MMTB_BLANK not in data, "the duplicate ⛔ button must be gone"
+    label = [lbl for lbl, d in buttons if d == initbot.CB_FIELD_CLEAR][0]
+    assert initbot.NO_CODE_PLACEHOLDER in label, "the label must say what it writes"
 
 
 def test_the_clear_button_is_offered_for_the_code_outside_manual_add():
@@ -222,6 +229,30 @@ def test_the_clear_button_is_offered_for_the_code_outside_manual_add():
 
     data = [d for _label, d in _buttons(sent[-1])]
     assert initbot.CB_FIELD_CLEAR in data
+
+
+def test_the_field_menu_offers_the_code_button_in_manual_add():
+    """The menu has no ⛔ button, so it must offer this one or the operator is stuck.
+
+    This is the reported bug: from the field menu in /n there was no way to turn
+    a misread code into CHƯA CÓ MÃ without walking to the end of the flow.
+    """
+    context = _Context({"kv": {"Mã MMTB": "B22402359"}, "is_manual_add": True})
+    sent = []
+
+    async def _capture(*a, **k):
+        sent.append(k.get("reply_markup"))
+        return None
+
+    context.bot = type("B", (), {"send_message": _capture})()
+
+    asyncio.run(initbot._prompt_field(context, 42, 1))
+
+    buttons = _buttons(sent[-1])
+    data = [d for _label, d in buttons]
+    assert initbot.CB_FIELD_CLEAR in data
+    label = [lbl for lbl, d in buttons if d == initbot.CB_FIELD_CLEAR][0]
+    assert initbot.NO_CODE_PLACEHOLDER in label
 
 
 def test_an_out_of_range_index_does_not_crash():

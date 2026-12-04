@@ -1312,9 +1312,11 @@ GUIDE_SECTIONS: dict = {
         "và model — xem mục <b>📋 Danh sách mẫu máy</b>.\n\n"
         "🚫 <b>Không có thông tin</b>: OCR đọc sai một trường (hoặc đọc ra thứ "
         "không có trên tem)? Bấm nút này để <b>để trống</b> trường đó — ô trong "
-        "Sheets sẽ trống và bạn điền tay sau. Riêng <b>Mã MMTB</b> thì bot lưu "
-        f"là <code>{NO_CODE_PLACEHOLDER}</code> (ô trống ở cột mã khó phân biệt "
-        "với dòng nhập dở).\n\n"
+        "Sheets sẽ trống và bạn điền tay sau. Riêng <b>Mã MMTB</b> thì nút có "
+        f"tên <b>⛔ Máy không có tem</b> và bot lưu là "
+        f"<code>{NO_CODE_PLACEHOLDER}</code> (ô trống ở cột mã khó phân biệt "
+        "với dòng nhập dở). Nút này có ở <b>mọi bước</b>, kể cả menu chọn "
+        "trường — không cần đi hết các bước mới sửa được mã sai.\n\n"
         f"💡 Máy <b>chưa có tem</b>? Bấm <b>⛔ Máy không có tem</b> — bot lưu "
         f"là <code>{NO_CODE_PLACEHOLDER}</code>. Nhiều máy cùng chưa có mã vẫn "
         f"lưu được (không bị coi là trùng). Khi tìm lại tem, dùng "
@@ -2275,10 +2277,11 @@ async def _save_ocr_data(query, context, source: str, force_dup: bool = False):
         )
 
         # QR last, best-effort: a broken QR must never break the save flow.
-        # The row the batch just landed in is passed through so an untagged
-        # machine's label goes into its own row, not the first untagged one.
+        # The row the batch just landed in was captured by `_persist_and_report`
+        # *before* this slow upload, so an untagged machine's label goes into
+        # its own row even if another save lands in the meantime.
         await _send_equipment_qr(
-            context, chat_id, kv, row_number=_last_saved_row(inserted, kv)
+            context, chat_id, kv, row_number=context.user_data.get("saved_rows")
         )
 
     context.user_data.clear()
@@ -2880,16 +2883,19 @@ async def _ask_next_field(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
         # to say "this field is genuinely unknown" instead of keeping a wrong
         # value or retyping the row later.
         #
-        # Mã MMTB is skipped here when the "no plate" button below is about to
-        # be shown: both buttons mean the same thing for that field, and two
-        # buttons that write CHƯA CÓ MÃ would just be a duplicate.
-        show_no_plate = key == "Mã MMTB" and context.user_data.get("is_manual_add")
-        if key in CLEARABLE_FIELDS and not show_no_plate:
-            keyboard.append([
-                InlineKeyboardButton(
-                    "🚫 Không có thông tin", callback_data=CB_FIELD_CLEAR
-                )
-            ])
+        # Mã MMTB is labelled for what it really does: it writes the sheet's own
+        # "no code" phrase, not an empty cell. One button, one meaning — the
+        # separate ⛔ button that used to sit above this one is gone, because
+        # two buttons writing CHƯA CÓ MÃ is worse than one.
+        if key in CLEARABLE_FIELDS:
+            clear_label = (
+                f"⛔ Máy không có tem ({NO_CODE_PLACEHOLDER})"
+                if key == "Mã MMTB"
+                else "🚫 Không có thông tin"
+            )
+            keyboard.append(
+                [InlineKeyboardButton(clear_label, callback_data=CB_FIELD_CLEAR)]
+            )
         if picker_allowed:
             keyboard += _picker_shortcut_row()
 
@@ -2902,19 +2908,6 @@ async def _ask_next_field(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
             suggestions = await _load_name_suggestions(context)
             if suggestions:
                 keyboard = _name_suggestion_rows(suggestions) + keyboard
-
-        # Mã MMTB: offer "no plate" up front. Without it the operator has to
-        # type something invalid (or skip) just to reach the warning screen
-        # that offers the same choice.
-        if key == "Mã MMTB" and context.user_data.get("is_manual_add"):
-            keyboard = [
-                [
-                    InlineKeyboardButton(
-                        f"⛔ Máy không có tem ({NO_CODE_PLACEHOLDER})",
-                        callback_data=CB_MMTB_BLANK,
-                    )
-                ]
-            ] + keyboard
 
         await context.bot.send_message(
             chat_id=chat_id,
@@ -3123,14 +3116,22 @@ async def _prompt_field(
             [InlineKeyboardButton("↩️ Quay lại danh sách", callback_data=CB_PICK_MENU)]
         )
         # Same "genuinely unknown" escape hatch as the sequential prompt.
+        #
+        # Mã MMTB gets the sheet's own phrase rather than an empty cell, so the
+        # button is labelled for what it really does. It is offered here even in
+        # the /n flow: the sequential prompt hides it because the ⛔ button
+        # already covers that case, but the field menu has no ⛔ button, and
+        # without this the operator had no way to turn a misread code into
+        # CHƯA CÓ MÃ without walking to the end of the flow.
         if key in CLEARABLE_FIELDS:
+            clear_label = (
+                f"⛔ Máy không có tem ({NO_CODE_PLACEHOLDER})"
+                if key == "Mã MMTB"
+                else "🚫 Không có thông tin"
+            )
             rows.insert(
                 len(rows) - 1,
-                [
-                    InlineKeyboardButton(
-                        "🚫 Không có thông tin", callback_data=CB_FIELD_CLEAR
-                    )
-                ],
+                [InlineKeyboardButton(clear_label, callback_data=CB_FIELD_CLEAR)],
             )
         markup = InlineKeyboardMarkup(rows)
 
