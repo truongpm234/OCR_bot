@@ -24,4 +24,8 @@ python-telegram-bot>=22.8
 # so this adds exactly one package. Lazy-imported: a missing package only
 # disables QR output, it never stops the bot from starting.
 qrcode[pil]>=7.4.2
+# Spreadsheet export for scratch/export_top_templates.py (MIT). Pure Python, no
+# compiled parts. Lazy-imported: without it the script falls back to CSV, so a
+# deployment that never runs the script does not need it.
+openpyxl>=3.1.0
 

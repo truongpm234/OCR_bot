@@ -37,6 +37,9 @@ images/
 
 # Generated QR label exports (see scratch/backfill_qr.py)
 scratch/qr_out/
+# Generated template ranking (see scratch/export_top_templates.py)
+scratch/top_templates.xlsx
+scratch/top_templates.csv
 
 # One-off debug dumps and scratch notes - not part of the product
 scratch/*.txt
