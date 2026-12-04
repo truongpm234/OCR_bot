@@ -1918,6 +1918,13 @@ async def _persist_and_report(
 
     Returns the list of Mã MMTB values that were actually written (empty when
     everything was a duplicate, or when the write failed).
+
+    The row numbers are captured **here**, immediately after the append, and
+    stashed in ``context.user_data["saved_rows"]``. ``_LAST_APPEND_ROWS`` is a
+    module-level side channel that the next append overwrites, so a caller that
+    awaits a slow Telegram upload before reading it would embed the label into
+    whatever row was written *next* — which is exactly the "the previous
+    machine's link turns into an image only when I save another one" symptom.
     """
     try:
         inserted = await sheet_service.append_results(ocr_results, source, force=force)
@@ -1945,6 +1952,9 @@ async def _persist_and_report(
         )
         return []
 
+    # Capture the row *now*: the side channel is overwritten by the next append.
+    context.user_data["saved_rows"] = _last_saved_row(inserted, {})
+
     if not inserted:
         await context.bot.send_message(
             chat_id=chat_id,
@@ -1968,6 +1978,13 @@ def _last_saved_row(inserted: list, kv: dict) -> Optional[int]:
     record therefore maps to the last row of the batch. Anything ambiguous
     (several records, or a response without ``tableRange``) returns ``None`` so
     the caller falls back to a code lookup instead of guessing.
+
+    **Read this immediately after the append.** ``_LAST_APPEND_ROWS`` is a
+    module-level side channel that the *next* append overwrites, so a caller
+    that awaits anything slow (sending a document, for instance) before calling
+    this would read the row of a later save and embed the label into the wrong
+    machine. :func:`_persist_and_report` therefore captures the row before it
+    returns, and callers pass that value through.
     """
     try:
         from app.helpers import last_append_rows
@@ -2009,6 +2026,13 @@ async def _send_equipment_qr(
         result = label_service.format_equipment_label(kv, bot_username)
         if result:
             buffer, caption = result
+            # Embed **before** the Telegram upload. `send_document` can take
+            # several seconds on a slow connection, and the operator often saves
+            # the next machine while it runs; embedding afterwards meant the
+            # image landed in whatever row was written next, so the sheet showed
+            # a plain link until the *following* save. Doing it first makes the
+            # image appear as soon as the save returns.
+            await _embed_label_in_sheet(kv, _label_png_bytes(buffer), row_number)
             await context.bot.send_document(
                 chat_id=chat_id,
                 document=buffer,
@@ -2016,10 +2040,6 @@ async def _send_equipment_qr(
                 caption=caption,
                 parse_mode="HTML",
             )
-            # The buffer was just consumed by Telegram; get the bytes from the
-            # image instead of re-rendering, so the sheet shows exactly what the
-            # operator was sent.
-            await _embed_label_in_sheet(kv, _label_png_bytes(buffer), row_number)
             return True
 
         # Label disabled/unavailable — fall back to the plain QR image.
@@ -2080,6 +2100,18 @@ async def _embed_label_in_sheet(
 
     try:
         if not row_number:
+            # A lookup by code is only safe for a real, unique code. Every
+            # untagged machine shares CHƯA CÓ MÃ, so the lookup would return the
+            # *first* one and overwrite that machine's image. Without a row
+            # number there is nothing safe to do, so skip instead of guessing.
+            from app.helpers import is_dedup_exempt
+
+            if not code or is_dedup_exempt(code):
+                logging.warning(
+                    f"[EMBED] No row number for '{code or '(no code)'}' and the "
+                    f"code is not unique; image not embedded."
+                )
+                return
             found = await sheet_service.lookup_row_by_mmtb(code)
             row_number = (found or {}).get("row_index")
 
@@ -3723,10 +3755,11 @@ async def handle_manual_save_confirmation(update: Update, context: ContextTypes.
             parse_mode="HTML",
         )
 
-        # QR last, best-effort. The row just written is passed through so an
-        # untagged machine's label lands in its own row.
+        # QR last, best-effort. The row was captured by `_persist_and_report`
+        # before this slow upload, so an untagged machine's label lands in its
+        # own row even if another save happens in the meantime.
         await _send_equipment_qr(
-            context, chat_id, kv, row_number=_last_saved_row(inserted, kv)
+            context, chat_id, kv, row_number=context.user_data.get("saved_rows")
         )
 
     context.user_data.clear()
