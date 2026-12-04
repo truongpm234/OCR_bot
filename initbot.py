@@ -116,7 +116,12 @@ except ValueError:
 # ─────────────────────────────────────────────
 # Conversation States
 # ─────────────────────────────────────────────
-SELECT_ENGINE, SELECT_STATUS, CONFIRM_RESULT, EDIT_FIELD, CONFIRM_SAVE, FIND_ASK_EDIT, MMTB_WARN, DUP_WARN = range(8)
+#: ``SELECT_STATUS`` used to sit between OCR and confirmation. It was removed:
+#: it was the only state that accepted nothing but its own buttons, so typing a
+#: status by hand matched no handler and fell through to the global fallback
+#: ("Hãy gửi ảnh để bắt đầu"), throwing away the OCR result. The status is now
+#: defaulted (see :data:`DEFAULT_STATUS`) and changed from the correction loop.
+SELECT_ENGINE, CONFIRM_RESULT, EDIT_FIELD, CONFIRM_SAVE, FIND_ASK_EDIT, MMTB_WARN, DUP_WARN = range(7)
 #: Menu listing every editable field, so one tap jumps straight to it.
 EDIT_PICK = 12
 #: Waiting for the operator to type the free-text NOTE. Kept apart from
@@ -338,6 +343,15 @@ STATUS_CHOICES: List[Tuple[str, str, str]] = [
 
 #: callback_data -> Vietnamese value stored in the sheet.
 STATUS_BY_CALLBACK: Dict[str, str] = {cb: value for _l, cb, value in STATUS_CHOICES}
+
+#: Status written when the operator never picks one.
+#:
+#: The status picker is no longer a mandatory step after OCR (it used to be the
+#: only state that accepted nothing but its own buttons, so typing a status by
+#: hand dropped the whole OCR result). The value is filled in here instead and
+#: can still be changed from the correction loop. "Đang hoạt động" is what the
+#: multi-image flow already hardcodes and the value that needs no follow-up.
+DEFAULT_STATUS = "Đang hoạt động"
 
 #: "Không có thông tin" — clear one field on purpose.
 #:
@@ -1288,6 +1302,8 @@ GUIDE_SECTIONS: dict = {
         "<b>📷 Đọc 1 hình</b> — gửi ảnh nhãn máy → chọn engine OCR → kiểm tra "
         "kết quả → xác nhận. Bot lưu vào Google Sheets và gửi kèm <b>thẻ in</b> "
         "+ <b>mã QR</b>.\n\n"
+        "Trạng thái mặc định là <b>Đang hoạt động</b>. Cần đổi thì bấm "
+        "<b>✏️ Sai, sửa lại</b> rồi chọn <b>⚡ Trạng thái</b>.\n\n"
         "<b>📚 Đọc nhiều hình</b> — gom nhiều ảnh rồi đọc một lượt.\n\n"
         "Trong bước kiểm tra bạn có thể bấm <b>📋 Chọn field khác để sửa</b> để "
         "nhảy thẳng tới đúng trường cần sửa, không phải đi qua hết các trường.\n"
@@ -1804,6 +1820,21 @@ async def handle_engine_choice(update: Update, context: ContextTypes.DEFAULT_TYP
         context.user_data["markdown_text"]   = markdown_text
         context.user_data["processing_time"] = processing_time
 
+        # ── Status default ─────────────────────────────
+        # The status picker used to be a mandatory step right after OCR, before
+        # the operator could even see the extracted values. It was the only
+        # state in this conversation that accepted *nothing but* its own
+        # buttons: typing a status by hand matched no handler and fell through
+        # to the global fallback ("Hãy gửi ảnh để bắt đầu"), losing the whole
+        # OCR result. The picker still exists — it is the `status` field in the
+        # correction loop, which is where the operator reviews the row anyway —
+        # so the step is gone and a sensible default is filled in here.
+        #
+        # "Đang hoạt động" is what the multi-image flow already hardcodes, and
+        # it is the value that needs no follow-up work on the machine.
+        if not (kv.get("status") or "").strip():
+            kv["status"] = DEFAULT_STATUS
+
         # ── Send formatted summary ─────────────────────
         formatted   = _format_result(kv, markdown_text, engine_name, processing_time)
         pretty_json = json.dumps(result, ensure_ascii=False, indent=2)
@@ -1821,14 +1852,23 @@ async def handle_engine_choice(update: Update, context: ContextTypes.DEFAULT_TYP
             parse_mode="Markdown",
         )
 
-        status_kb = status_keyboard()
+        # Straight to confirmation: the status is already set and can still be
+        # changed from "✏️ Sai, sửa lại" → ⚡ Trạng thái.
+        confirm_kb = [[
+            InlineKeyboardButton("✅ Đúng, lưu lại", callback_data=CB_CONFIRM_YES),
+            InlineKeyboardButton("✏️ Sai, sửa lại",  callback_data=CB_CONFIRM_EDIT),
+        ]]
         await context.bot.send_message(
             chat_id=query.message.chat_id,
-            text="⚡ *Chọn trạng thái thiết bị:*",
-            reply_markup=InlineKeyboardMarkup(status_kb),
+            text=(
+                "❓ *Thông tin trên có chính xác không?*\n\n"
+                f"⚡ Trạng thái mặc định: *{DEFAULT_STATUS}* "
+                "— bấm *Sai, sửa lại* nếu cần đổi."
+            ),
+            reply_markup=InlineKeyboardMarkup(confirm_kb),
             parse_mode="Markdown",
         )
-        return SELECT_STATUS
+        return CONFIRM_RESULT
 
     except httpx.TimeoutException:
         await context.bot.send_message(
@@ -1844,57 +1884,6 @@ async def handle_engine_choice(update: Update, context: ContextTypes.DEFAULT_TYP
             parse_mode="Markdown",
         )
         return ConversationHandler.END
-
-
-# ═════════════════════════════════════════════
-# STEP 2.5 — Status Choice
-# ═════════════════════════════════════════════
-async def handle_status_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-
-    status_data = query.data
-    chosen_status = STATUS_BY_CALLBACK.get(status_data)
-
-    if not chosen_status:
-        await query.edit_message_text(
-            "⚠️ Trạng thái không hợp lệ. Vui lòng chọn lại.",
-            parse_mode="HTML",
-        )
-        return SELECT_STATUS
-
-    context.user_data.setdefault("kv", {})["status"] = chosen_status
-
-    confirm_kb = [[
-        InlineKeyboardButton("✅ Đúng, lưu lại", callback_data=CB_CONFIRM_YES),
-        InlineKeyboardButton("✏️ Sai, sửa lại",  callback_data=CB_CONFIRM_EDIT),
-    ]]
-
-    kv = context.user_data["kv"]
-    markdown_text = context.user_data.get("markdown_text", "")
-    engine_name = context.user_data.get("engine_name", "OCR")
-    processing_time = context.user_data.get("processing_time", "?")
-
-    formatted = _format_result(kv, markdown_text, engine_name, processing_time)
-
-    await query.edit_message_text(
-        text=f"✔️ Đã chọn trạng thái: *{chosen_status}*",
-        parse_mode="Markdown",
-    )
-
-    await context.bot.send_message(
-        chat_id=query.message.chat_id,
-        text=formatted,
-        parse_mode="Markdown",
-    )
-
-    await context.bot.send_message(
-        chat_id=query.message.chat_id,
-        text="❓ *Thông tin trên có chính xác không?*",
-        reply_markup=InlineKeyboardMarkup(confirm_kb),
-        parse_mode="Markdown",
-    )
-    return CONFIRM_RESULT
 
 
 # ═════════════════════════════════════════════
@@ -4655,9 +4644,6 @@ conv_handler = ConversationHandler(
     states={
         SELECT_ENGINE: [
             CallbackQueryHandler(handle_engine_choice, pattern="^engine:"),
-        ],
-        SELECT_STATUS: [
-            CallbackQueryHandler(handle_status_choice, pattern="^status:"),
         ],
         CONFIRM_RESULT: [
             CallbackQueryHandler(handle_confirmation, pattern="^confirm:"),

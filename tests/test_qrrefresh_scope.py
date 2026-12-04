@@ -218,7 +218,6 @@ def test_enter_code_state_does_not_collide():
     """A duplicate state number would silently route input to another flow."""
     used = {
         initbot.SELECT_ENGINE,
-        initbot.SELECT_STATUS,
         initbot.CONFIRM_RESULT,
         initbot.EDIT_FIELD,
         initbot.CONFIRM_SAVE,

@@ -68,7 +68,7 @@ This project delivers a dual-service architecture:
 | **Model** | `Model` | `TTC-500T`, `MZ-1000`, `HAAS ST-10` | Model number or machinery specification |
 | **Xưởng** | `Xưởng` | `AH6`, `Xưởng AH2`, `Phân xưởng 1` | Production workshop or department |
 | **Vị trí** | `Vị trí` | `RHT1`, `B16`, `C12 (AH2)` | Plant column, grid coordinate, or line position |
-| **Trạng thái** | `status` | `Đang hoạt động`, `Ngưng hoạt động`, `Đã thanh lý`, `Chưa dán tem`, `Không xác định` | Operational status selected by the operator (choose `Không xác định` when it is not known or not legible) |
+| **Trạng thái** | `status` | `Đang hoạt động`, `Ngưng hoạt động`, `Đã thanh lý`, `Chưa dán tem`, `Không xác định` | Operational status. Defaults to `Đang hoạt động` on save; change it from the correction loop (`✏️ Sai, sửa lại` → `⚡ Trạng thái`) or the field menu. Choose `Không xác định` when it is not known or not legible |
 
 ### Output Format
 - **Telegram Preview**: Clean Markdown card with emoji badges, execution timing, and expandable raw JSON inspection block.
@@ -166,7 +166,7 @@ Bot: 📋 Kết quả OCR — Paddle OCR
      📦 Model: TTC-500T
      🏭 Xưởng: Xưởng AH6
      📍 Vị trí: B16
-     ⚡ Trạng thái: —
+     ⚡ Trạng thái: Đang hoạt động
 
 Bot: 🗂️ Raw JSON:
      {
@@ -174,15 +174,9 @@ Bot: 🗂️ Raw JSON:
        "key_value": { "machine_name": "...", "Mã MMTB": "B22401469", ... }
      }
 
-Bot: ⚡ Chọn trạng thái thiết bị:
-     [ 🟢 Đang hoạt động ]  [ 🔴 Ngưng hoạt động ]
-     [ ⚠️ Đã thanh lý ]     [ 🏷️ Chưa dán tem ]
-     [ ❔ Không xác định ]
+Bot: ❓ Thông tin trên có chính xác không?
 
-User clicks: [ 🟢 Đang hoạt động ]
-
-Bot: ✔️ Đã chọn trạng thái: Đang hoạt động
-     ❓ Thông tin trên có chính xác không?
+     ⚡ Trạng thái mặc định: Đang hoạt động — bấm Sai, sửa lại nếu cần đổi.
      [ ✅ Đúng, lưu lại ]  [ ✏️ Sai, sửa lại ]
 
 User clicks: [ ✅ Đúng, lưu lại ]
