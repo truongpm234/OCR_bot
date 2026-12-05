@@ -43,6 +43,7 @@ This project delivers a dual-service architecture:
 ### Core Capabilities Today
 - **Single-Image OCR Mode ("📷 Đọc 1 hình")**: Send an individual tag photo, choose the OCR engine (PaddleOCR or Gemini 1–5), preview the structured card and raw JSON, pick operational status, review or correct fields interactively, and commit to Google Sheets.
 - **Batch / Multi-Image OCR Mode ("📚 Đọc nhiều hình")**: Accumulate a queue of multiple label photos, trigger concurrent OCR (`asyncio.gather`), automatically evaluate validity, detect within-batch and sheet duplicates, and batch-save all valid items in a single click.
+- **Auto-Engine Album Mode (send 2+ photos at once)**: Just send the photos — no menu, no engine question. The bot groups them by debounce (`PhotoBatcher`), picks an engine itself (Paddle first, then Gemini 1–5), and only asks the operator when every engine is out of quota (HTTP 503). Results are shown, then written to the **`Nháp`** draft tab instead of the register. A single photo still takes the original one-photo flow.
 - **Factory & Workshop Hierarchy Selection (`/x`)**: An inline interactive wizard to configure factory facilities (e.g. An Hạ, Long An, Miền Trung, Nghi Sơn, Vũng Tàu), sub-workshops, and plant column coordinates (`A`–`F`, `1`–`25`).
 - **Quick Location Adjustment (`/l [vị_trí]`)**: Set or update user default plant column coordinates instantly. After saving any record, the bot displays inline stepper buttons (`⬅️ dec`, `🆗 keep`, `➡️ inc`) to update location without typing.
 - **Equipment Sheet Lookup & In-Place Editing (`/sua <mã_mmtb>`, alias `/f` / `/edit`)**: Look up existing machines in Google Sheets by ID code, display current parameters, and trigger field-by-field updates back into the existing sheet row.
@@ -601,7 +602,10 @@ Industrial nameplates often feature challenging layouts: QR codes splitting text
 | `▶️ Tiến hành đọc` | `handle_multi_proceed` | Validates collected photo queue and opens OCR engine picker for concurrent batch execution. |
 | `↩️ Trở về` | `handle_multi_go_back` | Exits multi-image queue mode and returns to main menu. |
 | `pos_set:<pos>` | `handle_position_adjustment_callback` | Inline button callback triggered by `⬅️`, `🆗`, or `➡️` to increment, keep, or decrement column grid position. |
-| `Photo Message` | `handle_photo` / `handle_multi_image_photo` | Photo input handler (intercepted by multi-image collector at priority group `-1` when collecting; otherwise routed to conversation handler). |
+| `Photo Message` | `handle_batch_photo` (group `-2`) → `handle_photo` / `handle_multi_image_photo` | Every photo is first buffered by the album batcher. After a 2.5 s quiet gap: 1 photo → the original engine picker; 2+ photos → automatic engine, results, then the `Nháp` tab. Skipped while the explicit "📚 Đọc nhiều hình" mode is active. |
+| `batch_engine:<key>` | `handle_batch_engine_choice` | Operator picks an engine after every automatic option returned 503. Exhausted engines are not offered again. |
+| `batch_save:confirm` | `handle_batch_save` | Writes the reviewed album to the `Nháp` draft tab (no dedup, no QR). |
+| `batch_save:cancel` | `handle_batch_cancel` | Discards the reviewed album. |
 
 ---
 

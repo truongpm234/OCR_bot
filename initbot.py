@@ -30,6 +30,12 @@ from bot.services.sheet_service import SheetService
 from bot.services.duplicate_service import DuplicateService
 from bot.services import equipment_list_service as _list_service
 from bot.services import label_service, qr_service
+from bot.services import draft_sheet_service
+from bot.services.engine_selector import (
+    build_engine_options,
+    is_quota_exhausted,
+)
+from bot.services.photo_batch_service import PhotoBatcher
 from bot.ui import field_picker as _picker
 from app import helpers
 from app.helpers import (
@@ -141,6 +147,11 @@ class BotState(str, Enum):
     MULTI_IMAGE_PROCESSING      = "multi_image_processing"
     MULTI_IMAGE_REVIEW          = "multi_image_review"
     MULTI_IMAGE_SAVING          = "multi_image_saving"
+    # Auto-engine batch flow: 2+ photos sent in one go, no engine question.
+    BATCH_PROCESSING            = "batch_processing"
+    BATCH_REVIEW                = "batch_review"
+    BATCH_SAVING                = "batch_saving"
+    BATCH_SELECTING_ENGINE      = "batch_selecting_engine"
 
 # ─────────────────────────────────────────────
 # Persistent ReplyKeyboard definitions
@@ -209,6 +220,12 @@ CB_MULTI_GEMINI_5 = "multi_engine:gemini5"
 # Callback data for multi-image save confirmation
 CB_MULTI_SAVE   = "multi_save:confirm"
 CB_MULTI_CANCEL = "multi_save:cancel"
+
+# Callback data for the auto-engine batch flow (10 photos in one send).
+# The prefix is distinct from "multi_engine:" so the two flows never collide.
+CB_BATCH_ENGINE_PREFIX = "batch_engine:"
+CB_BATCH_SAVE          = "batch_save:confirm"
+CB_BATCH_CANCEL        = "batch_save:cancel"
 CFG_SELECT_FACTORY, CFG_SELECT_WORKSHOP, CFG_SELECT_LETTER, CFG_SELECT_NUMBER = range(8, 12)
 
 # Callback data constants
@@ -1690,6 +1707,14 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # STEP 1 — Photo received → ask engine
 # ═════════════════════════════════════════════
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # The batch collector (group -2) already buffered this photo. It will decide
+    # after a short quiet gap whether this is a lone photo (→ ask for an engine)
+    # or part of an album (→ pick an engine automatically). Prompting here as
+    # well would show the engine keyboard twice for a single photo.
+    batcher = _batch_handlers.get("batcher")
+    if batcher is not None and batcher.pending_count(update.effective_user.id) > 0:
+        return
+
     photo = update.message.photo[-1]          # largest available resolution
     context.user_data["pending_file_id"] = photo.file_id
 
@@ -4041,7 +4066,11 @@ def _apply_context_overrides(kv: dict, context: ContextTypes.DEFAULT_TYPE, user_
 async def _ocr_one_image(bot, file_id: str, endpoint: str, index: int) -> dict:
     """
     Downloads a Telegram photo and POSTs it to the OCR endpoint.
-    Returns a dict with keys: file_id, kv, markdown, error.
+    Returns a dict with keys: file_id, kv, markdown, error, status_code.
+
+    ``status_code`` is carried out so the batch flow can tell "this engine is out
+    of quota" (HTTP 503) apart from "this one photo failed" — the two need very
+    different handling.
     """
     try:
         telegram_file = await bot.get_file(file_id)
@@ -4057,37 +4086,48 @@ async def _ocr_one_image(bot, file_id: str, endpoint: str, index: int) -> dict:
         if response.status_code != 200:
             logging.error(f"[MULTI] Image {index}: API error {response.status_code}")
             return {"file_id": file_id, "kv": {}, "markdown": "",
-                    "error": f"API lỗi {response.status_code}"}
+                    "error": f"API lỗi {response.status_code}",
+                    "status_code": response.status_code}
 
         data = response.json()
         results = data.get("results", [])
         if not results:
             return {"file_id": file_id, "kv": {}, "markdown": "",
-                    "error": "Không tìm thấy kết quả OCR"}
+                    "error": "Không tìm thấy kết quả OCR", "status_code": 200}
 
         result = results[0]
         kv = dict(result.get("key_value", {}))
         markdown = result.get("markdown", "")
-        return {"file_id": file_id, "kv": kv, "markdown": markdown, "error": None}
+        return {"file_id": file_id, "kv": kv, "markdown": markdown,
+                "error": None, "status_code": 200}
 
     except httpx.TimeoutException:
         logging.error(f"[MULTI] Image {index}: timeout")
-        return {"file_id": file_id, "kv": {}, "markdown": "", "error": "Timeout"}
+        return {"file_id": file_id, "kv": {}, "markdown": "",
+                "error": "Timeout", "status_code": None}
     except Exception as e:
         logging.exception(f"[MULTI] Image {index}: unexpected error")
-        return {"file_id": file_id, "kv": {}, "markdown": "", "error": str(e)}
+        return {"file_id": file_id, "kv": {}, "markdown": "",
+                "error": str(e), "status_code": None}
 
 
 # ─────────────────────────────────────────────
 # Helper: format a multi-image OCR result list as a message
 # ─────────────────────────────────────────────
-def _format_multi_results(classified: list) -> str:
-    """classified is a list of dicts with keys: kv, valid, duplicate, within_batch_dup, error."""
+def _format_multi_results(classified: list, elapsed: float = 0.0) -> str:
+    """classified is a list of dicts with keys: kv, valid, duplicate, within_batch_dup, error.
+
+    ``elapsed`` is optional so existing callers that pass only the list keep
+    working; when given it is shown as a timing hint under the header.
+    """
     valid_count   = sum(1 for m in classified if m["valid"] and not m["duplicate"] and not m["within_batch_dup"])
     dup_count     = sum(1 for m in classified if m["duplicate"] or m["within_batch_dup"])
     invalid_count = sum(1 for m in classified if not m["valid"])
 
-    msg  = "📋 <b>Kết quả đọc OCR</b>\n\n"
+    msg  = "📋 <b>Kết quả đọc OCR</b>\n"
+    if elapsed:
+        msg += f"<i>Thời gian: {elapsed}s</i>\n"
+    msg += "\n"
     msg += f"Đã nhận diện: <b>{len(classified)} thiết bị</b>\n"
     msg += f"✅ Có thể lưu: <b>{valid_count}</b>\n"
     msg += f"⚠️ Đã tồn tại / trùng lặp: <b>{dup_count}</b>\n"
@@ -4576,6 +4616,488 @@ async def handle_multi_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
 
 
+# ═════════════════════════════════════════════
+# AUTO-ENGINE BATCH FLOW (2+ photos sent in one go)
+# ═════════════════════════════════════════════
+#
+# Sending ten photos at once is a different job from reading one: the operator
+# does not want ten engine pickers, and a half-finished album is worse than no
+# album. So this flow
+#   1. groups the photos (PhotoBatcher),
+#   2. picks an engine itself (engine_selector),
+#   3. only asks the operator when every engine is out of quota,
+#   4. shows the results, then
+#   5. writes them to the "Nháp" draft tab instead of the register.
+#
+# A batch of exactly one photo is handed back to the single-image flow, so
+# "đọc 1 ảnh" behaves exactly as before.
+
+#: Process-wide wiring for the batch flow: the batcher, the application, and the
+#: chat id per user (the batcher only knows user ids).
+_batch_handlers: dict = {}
+
+
+def _batch_engine_options() -> list:
+    """The engines the batch flow may use, in preference order."""
+    return build_engine_options(
+        paddle_enabled=PADDLE_ENABLED,
+        paddle_endpoint=PADDLE_ENDPOINT,
+        gemini_endpoint=GEMINI_ENDPOINT,
+        gemini_models=[GEMINI_MODEL, GEMINI_MODEL_2, GEMINI_MODEL_3,
+                       GEMINI_MODEL_4, GEMINI_MODEL_5],
+        paddle_callback=CB_MULTI_PADDLE,
+        gemini_callbacks=[CB_MULTI_GEMINI_1, CB_MULTI_GEMINI_2, CB_MULTI_GEMINI_3,
+                          CB_MULTI_GEMINI_4, CB_MULTI_GEMINI_5],
+    )
+
+
+def _batch_engine_keyboard(options: list) -> InlineKeyboardMarkup:
+    """Keyboard offering the engines that still have quota."""
+    rows = [
+        [InlineKeyboardButton(
+            f"✨ {option.label}",
+            callback_data=f"{CB_BATCH_ENGINE_PREFIX}{option.key}",
+        )]
+        for option in options
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
+def _format_batch_results(classified: list, engine_name: str, elapsed: float) -> str:
+    """Render the batch OCR results as one HTML message."""
+    ok_count      = sum(1 for m in classified if m["valid"])
+    invalid_count = sum(1 for m in classified if not m["valid"])
+
+    msg  = "📋 <b>Kết quả đọc hàng loạt</b>\n"
+    msg += f"<i>Engine: {html.escape(engine_name)} · {elapsed}s</i>\n\n"
+    msg += f"Đã nhận diện: <b>{len(classified)} thiết bị</b>\n"
+    msg += f"✅ Đọc được mã: <b>{ok_count}</b>\n"
+    msg += f"❌ Không đọc được mã: <b>{invalid_count}</b>\n\n"
+
+    for i, m in enumerate(classified, 1):
+        kv = m["kv"]
+        badge = "✅" if m["valid"] else "❌"
+        name = _get_kv(kv, "machine_name") or "(Không rõ tên)"
+        msg += f"{badge} <b>{i}. {html.escape(name)}</b>\n"
+        msg += f"   🔢 Mã MMTB: <code>{html.escape(_get_kv(kv, 'Mã MMTB'))}</code>\n"
+        msg += f"   📦 Model: {html.escape(_get_kv(kv, 'Model'))}\n"
+        msg += f"   🏭 Xưởng: {html.escape(_get_kv(kv, 'Xưởng'))}\n"
+        msg += f"   📍 Vị trí: {html.escape(_get_kv(kv, 'Vị trí'))}\n"
+        if m.get("error"):
+            msg += f"   ⚠️ Lỗi OCR: {html.escape(m['error'])}\n"
+        msg += "\n"
+
+    return msg.strip()
+
+
+def _classify_batch(raw_results: list, context: ContextTypes.DEFAULT_TYPE,
+                    user_id: int) -> list:
+    """Turn raw OCR output into the rows the review message and the draft need."""
+    classified = []
+    for raw in raw_results:
+        kv = raw.get("kv") or {}
+        error = raw.get("error")
+
+        if error or not kv:
+            classified.append({
+                "kv": kv,
+                "markdown": raw.get("markdown", ""),
+                "valid": False,
+                "error": error or "OCR trả về rỗng",
+            })
+            continue
+
+        kv = _apply_context_overrides(kv, context, user_id)
+        kv["status"] = "Đang hoạt động"
+
+        mmtb = _get_kv(kv, "Mã MMTB").strip()
+        is_valid = bool(validate_mmtb(mmtb)) and mmtb not in ("", "—", "CHƯA CÓ MÃ")
+
+        classified.append({
+            "kv": kv,
+            "markdown": raw.get("markdown", ""),
+            "valid": is_valid,
+            "error": None,
+        })
+
+    return classified
+
+
+async def _run_batch_ocr(bot, chat_id: int, user_id: int,
+                         context: ContextTypes.DEFAULT_TYPE,
+                         images: list, options: list,
+                         start_index: int = 0) -> None:
+    """OCR every photo with the first engine that still has quota.
+
+    Walks ``options`` from ``start_index``. A 503 means that engine is out of
+    quota, so the next one is tried automatically; if none is left, the operator
+    is asked to choose (the exhausted ones are not offered again).
+    """
+    if start_index >= len(options):
+        await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                "⚠️ <b>Tất cả engine đã hết lượt sử dụng.</b>\n\n"
+                "Vui lòng thêm API key mới hoặc thử lại sau."
+            ),
+            parse_mode="HTML",
+        )
+        context.user_data["bot_state"] = BotState.NORMAL
+        return
+
+    option = options[start_index]
+    context.user_data["bot_state"] = BotState.BATCH_PROCESSING
+
+    progress = await bot.send_message(
+        chat_id=chat_id,
+        text=(
+            f"⏳ Đang đọc <b>{len(images)}</b> hình với <b>{html.escape(option.label)}</b>...\n\n"
+            "Vui lòng đợi trong giây lát."
+        ),
+        parse_mode="HTML",
+    )
+
+    logging.info(
+        f"[BATCH] User {user_id}: OCR {len(images)} image(s) with {option.label}"
+    )
+
+    import time as _time
+    started = _time.perf_counter()
+    tasks = [
+        _ocr_one_image(bot, file_id, option.endpoint, i + 1)
+        for i, file_id in enumerate(images)
+    ]
+    raw_results = await asyncio.gather(*tasks)
+    elapsed = round(_time.perf_counter() - started, 1)
+
+    # ── Out of quota? Move to the next engine, or ask the operator ──────────
+    quota_hit = any(
+        is_quota_exhausted(r.get("status_code") or 0) for r in raw_results
+    )
+    if quota_hit:
+        remaining = options[start_index + 1:]
+        logging.warning(
+            f"[BATCH] {option.label} is out of quota; "
+            f"{len(remaining)} engine(s) left to try."
+        )
+
+        if remaining:
+            try:
+                await progress.edit_text(
+                    f"⚠️ <b>{html.escape(option.label)}</b> đã hết lượt sử dụng.\n\n"
+                    f"🔄 Tự động chuyển sang <b>{html.escape(remaining[0].label)}</b>...",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+            await _run_batch_ocr(
+                bot, chat_id, user_id, context, images, options, start_index + 1
+            )
+            return
+
+        # Nothing left — the operator has to pick.
+        context.user_data["bot_state"] = BotState.BATCH_SELECTING_ENGINE
+        context.user_data["batch_images"] = images
+        context.user_data["batch_options"] = options
+
+        # Every engine up to and including this one has already answered 503, so
+        # none of them may be offered again — only the ones never tried.
+        exhausted = {o.key for o in options[:start_index + 1]}
+        still_available = [o for o in options if o.key not in exhausted]
+
+        ask_text = (
+            f"⚠️ <b>{html.escape(option.label)}</b> đã hết lượt sử dụng "
+            "và không còn engine nào khác.\n\n"
+            "Vui lòng chọn engine khác để tiếp tục:"
+        )
+        keyboard = _batch_engine_keyboard(still_available)
+        try:
+            await progress.edit_text(ask_text, reply_markup=keyboard, parse_mode="HTML")
+        except Exception:
+            await bot.send_message(
+                chat_id=chat_id, text=ask_text,
+                reply_markup=keyboard, parse_mode="HTML",
+            )
+        return
+
+    # ── Results ────────────────────────────────────────────────────────────
+    load_user_config(user_id, context)
+    classified = _classify_batch(raw_results, context, user_id)
+
+    context.user_data["batch_classified"] = classified
+    context.user_data["batch_engine_name"] = option.label
+    context.user_data["bot_state"] = BotState.BATCH_REVIEW
+
+    result_text = _format_batch_results(classified, option.label, elapsed)
+    try:
+        await progress.edit_text(result_text, parse_mode="HTML")
+    except Exception:
+        await bot.send_message(chat_id=chat_id, text=result_text, parse_mode="HTML")
+
+    saveable = sum(1 for m in classified if m["valid"])
+    if saveable:
+        confirm_text = (
+            f"Bạn có muốn lưu <b>{saveable}</b> thiết bị vào sheet "
+            f"<b>{draft_sheet_service.DRAFT_TAB_NAME}</b> không?"
+        )
+    else:
+        confirm_text = (
+            "⚠️ Không có thiết bị nào đọc được mã MMTB.\n"
+            "Bạn vẫn có thể lưu vào sheet Nháp để xem lại sau."
+        )
+
+    await bot.send_message(
+        chat_id=chat_id,
+        text=confirm_text,
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(
+                f"💾 Lưu vào {draft_sheet_service.DRAFT_TAB_NAME}",
+                callback_data=CB_BATCH_SAVE,
+            )],
+            [InlineKeyboardButton("❌ Hủy", callback_data=CB_BATCH_CANCEL)],
+        ]),
+        parse_mode="HTML",
+    )
+
+
+async def _on_photo_batch(user_id: int, images: list) -> None:
+    """Called by the batcher once the operator has stopped sending photos.
+
+    A single photo is not a batch: it goes back to the original flow, which asks
+    the operator to pick an engine. Two or more photos take the automatic path.
+    """
+    application = _batch_handlers.get("application")
+    if application is None:
+        logging.error("[BATCH] No application registered — dropping batch")
+        return
+
+    bot = application.bot
+    chat_id = _batch_handlers.get("chat_id", {}).get(user_id, user_id)
+
+    # ``user_data`` lives on the application and is keyed by user id, so the
+    # context must be built with that id — otherwise ``user_data`` is ``None``
+    # and every state write below would be lost.
+    from telegram.ext import CallbackContext
+    context = CallbackContext(application, chat_id=chat_id, user_id=user_id)
+
+    if len(images) == 1:
+        logging.info(f"[BATCH] User {user_id}: single photo → single-image flow")
+        context.user_data["pending_file_id"] = images[0]
+        context.user_data["bot_state"] = BotState.NORMAL
+
+        keyboard = []
+        if PADDLE_ENABLED:
+            keyboard.append([InlineKeyboardButton("🔵 Paddle OCR", callback_data=CB_PADDLE)])
+        keyboard += [
+            [InlineKeyboardButton(f"✨ Gemini {GEMINI_MODEL}", callback_data=CB_GEMINI_1)],
+            [InlineKeyboardButton(f"✨ Gemini {GEMINI_MODEL_2}", callback_data=CB_GEMINI_2)],
+            [InlineKeyboardButton(f"✨ Gemini {GEMINI_MODEL_3}", callback_data=CB_GEMINI_3)],
+            [InlineKeyboardButton(f"✨ Gemini {GEMINI_MODEL_4}", callback_data=CB_GEMINI_4)],
+            [InlineKeyboardButton(f"✨ Gemini {GEMINI_MODEL_5}", callback_data=CB_GEMINI_5)],
+        ]
+        await bot.send_message(
+            chat_id=chat_id,
+            text="🖼️ Ảnh đã nhận! Chọn engine OCR để xử lý:",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+        return
+
+    options = _batch_engine_options()
+    if not options:
+        await bot.send_message(
+            chat_id=chat_id,
+            text="⚠️ Chưa cấu hình engine OCR nào. Vui lòng kiểm tra lại cấu hình.",
+        )
+        return
+
+    try:
+        await _run_batch_ocr(bot, chat_id, user_id, context, images, options)
+    except Exception:
+        # The batcher swallows handler errors so it never wedges, which would
+        # leave the operator staring at "đã nhận N hình" forever. Say something.
+        logging.exception(f"[BATCH] OCR run failed for user {user_id}")
+        context.user_data["bot_state"] = BotState.NORMAL
+        await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                "❌ <b>Đọc lô ảnh thất bại.</b>\n\n"
+                "Vui lòng gửi lại ảnh hoặc thử lại sau."
+            ),
+            parse_mode="HTML",
+        )
+
+
+async def handle_batch_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Collect every photo into the batcher; the batch runs after a quiet gap.
+
+    Registered in group -2 so it sees photos before the multi-image collector
+    and before ``conv_handler``. It never stops propagation: the single-image
+    flow still needs to see the photo when the batch turns out to be one image.
+    """
+    message = update.message
+    if not message or not message.photo:
+        return
+
+    user_id = update.effective_user.id
+    file_id = message.photo[-1].file_id
+
+    batcher = _batch_handlers.get("batcher")
+    if batcher is None:
+        return
+
+    # The explicit "📚 Đọc nhiều hình" mode has its own collector and its own
+    # engine picker. Buffering here as well would run a second, automatic OCR
+    # pass over the same photos, so that mode keeps full control.
+    if context.user_data.get("bot_state") in (
+        BotState.MULTI_IMAGE_COLLECTING,
+        BotState.MULTI_IMAGE_SELECTING_MODEL,
+        BotState.MULTI_IMAGE_PROCESSING,
+        BotState.MULTI_IMAGE_REVIEW,
+        BotState.MULTI_IMAGE_SAVING,
+    ):
+        return
+
+    _batch_handlers.setdefault("chat_id", {})[user_id] = message.chat_id
+    count = batcher.add(user_id, file_id)
+
+    logging.info(f"[BATCH] User {user_id}: photo #{count} buffered")
+
+    # Only speak up from the second photo: a lone photo is handled by the
+    # existing single-image flow, which sends its own prompt.
+    if count >= 2:
+        await message.reply_text(
+            f"📚 Đã nhận <b>{count}</b> hình — sẽ tự động đọc khi bạn gửi xong.",
+            parse_mode="HTML",
+        )
+
+
+async def handle_batch_engine_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Operator picked an engine after every automatic option ran out of quota."""
+    query = update.callback_query
+    await query.answer()
+
+    if context.user_data.get("bot_state") != BotState.BATCH_SELECTING_ENGINE:
+        await query.edit_message_text("⚠️ Trạng thái không hợp lệ. Vui lòng gửi lại ảnh.")
+        return
+
+    key = query.data[len(CB_BATCH_ENGINE_PREFIX):]
+    options = context.user_data.get("batch_options") or _batch_engine_options()
+    images = context.user_data.get("batch_images") or []
+
+    chosen = next((o for o in options if o.key == key), None)
+    if chosen is None or not images:
+        await query.edit_message_text("⚠️ Không tìm thấy engine hoặc ảnh. Vui lòng gửi lại.")
+        context.user_data["bot_state"] = BotState.NORMAL
+        return
+
+    # Start from the chosen engine and keep the rest as fallbacks.
+    ordered = [chosen] + [o for o in options if o.key != chosen.key]
+    await _run_batch_ocr(
+        context.bot, query.message.chat_id, query.from_user.id,
+        context, images, ordered,
+    )
+
+
+async def handle_batch_save(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Write the reviewed batch into the "Nháp" draft tab."""
+    query = update.callback_query
+    await query.answer()
+
+    if context.user_data.get("bot_state") != BotState.BATCH_REVIEW:
+        await query.edit_message_text("⚠️ Trạng thái không hợp lệ. Vui lòng gửi lại ảnh.")
+        return
+
+    context.user_data["bot_state"] = BotState.BATCH_SAVING
+    classified = context.user_data.get("batch_classified") or []
+    chat_id = query.message.chat_id
+
+    if not classified:
+        await query.edit_message_text("⚠️ Không có dữ liệu để lưu.")
+        context.user_data["bot_state"] = BotState.NORMAL
+        return
+
+    await query.edit_message_text(
+        f"💾 Đang lưu <b>{len(classified)}</b> thiết bị vào sheet "
+        f"<b>{draft_sheet_service.DRAFT_TAB_NAME}</b>...",
+        parse_mode="HTML",
+    )
+
+    results = [
+        OCRResult(markdown=m.get("markdown", ""), key_value=m["kv"])
+        for m in classified
+    ]
+
+    try:
+        written = await draft_sheet_service.append_draft_rows(results, "TELEGRAM_BATCH")
+    except (SheetsUnavailableError, SheetsWriteError) as exc:
+        logging.error(f"[BATCH] Draft write failed: {exc}")
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                "❌ <b>Lưu vào sheet Nháp thất bại</b>\n\n"
+                f"<code>{html.escape(str(exc))}</code>"
+            ),
+            parse_mode="HTML",
+        )
+        context.user_data["bot_state"] = BotState.NORMAL
+        return
+    except Exception:
+        logging.exception("[BATCH] Unexpected error writing draft rows")
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="❌ Không thể lưu dữ liệu. Vui lòng thử lại.",
+        )
+        context.user_data["bot_state"] = BotState.NORMAL
+        return
+
+    logging.info(
+        f"[BATCH] Wrote {len(written)} row(s) to '{draft_sheet_service.DRAFT_TAB_NAME}'"
+    )
+
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=(
+            f"✅ <b>Đã lưu {len(written)} thiết bị vào sheet "
+            f"{draft_sheet_service.DRAFT_TAB_NAME}.</b>\n\n"
+            "Dữ liệu trong sheet Nháp <i>chưa</i> được kiểm tra trùng mã và "
+            "<i>chưa</i> có tem QR. Hãy xem lại rồi nhập chính thức khi cần."
+        ),
+        parse_mode="HTML",
+    )
+
+    _reset_batch_state(context)
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text="📷 Sẵn sàng nhận lô ảnh mới.",
+        reply_markup=MAIN_MENU_KEYBOARD,
+    )
+
+
+async def handle_batch_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Discard the reviewed batch."""
+    query = update.callback_query
+    await query.answer()
+
+    await query.edit_message_text("❌ Đã hủy. Không có dữ liệu nào được lưu.")
+
+    _reset_batch_state(context)
+    logging.info(f"[BATCH] User {query.from_user.id} cancelled the batch")
+
+    await context.bot.send_message(
+        chat_id=query.message.chat_id,
+        text="📷 Sẵn sàng nhận lô ảnh mới.",
+        reply_markup=MAIN_MENU_KEYBOARD,
+    )
+
+
+def _reset_batch_state(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Drop every key the batch flow owns and return to the normal state."""
+    for key in ("batch_images", "batch_classified", "batch_options",
+                "batch_engine_name"):
+        context.user_data.pop(key, None)
+    context.user_data["bot_state"] = BotState.NORMAL
+
+
 # ─────────────────────────────────────────────
 # Fallback: unexpected text outside EDIT_FIELD state
 # ─────────────────────────────────────────────
@@ -5037,6 +5559,16 @@ if __name__ == "__main__":
     app = builder.post_init(_post_init).post_shutdown(_post_shutdown).build()
 
 
+    # ── Priority group -2: batch collector sees every photo first ────────────
+    # It only buffers the photo and never stops propagation, so the single-image
+    # flow still receives it when the "batch" turns out to be one photo.
+    _batch_handlers["application"] = app
+    _batch_handlers["batcher"] = PhotoBatcher(_on_photo_batch)
+    app.add_handler(
+        MessageHandler(filters.PHOTO, handle_batch_photo),
+        group=-2,
+    )
+
     # ── Priority group -1: intercept multi-image photos BEFORE conv_handler ──
     app.add_handler(
         MessageHandler(filters.PHOTO, handle_multi_image_photo),
@@ -5137,6 +5669,14 @@ if __name__ == "__main__":
     app.add_handler(CallbackQueryHandler(handle_multi_engine_choice,  pattern="^multi_engine:"))
     app.add_handler(CallbackQueryHandler(handle_multi_save_confirm,    pattern=f"^{CB_MULTI_SAVE}$"))
     app.add_handler(CallbackQueryHandler(handle_multi_cancel,          pattern=f"^{CB_MULTI_CANCEL}$"))
+
+    # ── Auto-engine batch flow callbacks ──────────────────────────────────────
+    app.add_handler(CallbackQueryHandler(
+        handle_batch_engine_choice, pattern=f"^{CB_BATCH_ENGINE_PREFIX}"))
+    app.add_handler(CallbackQueryHandler(
+        handle_batch_save,   pattern=f"^{CB_BATCH_SAVE}$"))
+    app.add_handler(CallbackQueryHandler(
+        handle_batch_cancel, pattern=f"^{CB_BATCH_CANCEL}$"))
 
     # ── Existing handlers (unchanged) ─────────────────────────────────────────
     app.add_handler(config_conv_handler)
