@@ -49,7 +49,7 @@ from bot.services.qr_service import (
     build_qr_image,
     resolve_bot_username,
 )
-from bot.services.text_utils import normalize_position
+from bot.services.text_utils import is_dedup_exempt, normalize_position
 
 logger = logging.getLogger(__name__)
 
@@ -243,6 +243,22 @@ def _error_level():
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _is_untagged(code: str) -> bool:
+    """True when ``code`` is the "no plate" sentinel rather than a real code.
+
+    The sheet stores ``CHƯA CÓ MÃ`` for an untagged machine so an empty column B
+    can be told apart from a half-finished row, and that phrase is already
+    exempt from the duplicate check and from the QR deep link. On a printed card
+    it must not appear at all: it reads like a real Mã MMTB and leaves no room
+    to write the real one in by hand.
+
+    Delegates to :func:`is_dedup_exempt`, the single source of truth, so the
+    label cannot drift from the rest of the bot (it also covers ``—`` and the
+    empty string).
+    """
+    return is_dedup_exempt(code)
+
+
 def _label_values(kv: Optional[Dict[str, Any]]) -> list:
     """``[(display label, value), ...]`` in label order, blanks as ``""``.
 
@@ -266,6 +282,14 @@ def _label_values(kv: Optional[Dict[str, Any]]) -> list:
             value = normalize_position(value) or value
         elif key == "NGÀY KIỂM TRA" and not value:
             value = _today_ddmmyyyy()
+        elif key == "Mã MMTB" and _is_untagged(value):
+            # ``CHƯA CÓ MÃ`` is the sentinel the sheet stores for an untagged
+            # machine, so an empty column B stays distinguishable from a
+            # half-finished row. It is bookkeeping, not a code: printing it on
+            # the card would look like a real Mã MMTB and leave no room to
+            # write the real one in. The row is left blank, like any other
+            # field the operator still has to fill in by hand.
+            value = ""
         out.append((display, value or ""))
     return out
 
@@ -315,6 +339,10 @@ def build_label_image(
 
     values = _label_values(kv)
     code_value = _get_field(kv, "Mã MMTB")
+    # The sentinel is not a code, so it must not end up in the file name either
+    # (``the_CHƯA CÓ MÃ.png`` for every untagged machine would collide).
+    if _is_untagged(code_value):
+        code_value = ""
 
     # ── Logo (top-left, small) ─────────────────────────────────────────────
     logo_h = int(qr_px * LOGO_HEIGHT_RATIO) if qr_px else int(px * 0.5)
@@ -551,11 +579,20 @@ def format_equipment_label(
 
 
 def build_label_caption(kv: Optional[Dict[str, Any]]) -> str:
-    """HTML caption sent with the label photo (Telegram, ``parse_mode='HTML'``)."""
+    """HTML caption sent with the label photo (Telegram, ``parse_mode='HTML'``).
+
+    An untagged machine shows ``chưa có mã`` rather than the stored sentinel
+    ``CHƯA CÓ MÃ``: the caption is a message to the operator, and the sentinel
+    in capitals reads like a real code — the same reason the printed card
+    leaves the row blank.
+    """
     import html as _html
 
     code = _get_field(kv, "Mã MMTB")
-    safe = _html.escape(code) if code else "chưa có mã"
+    if not code or _is_untagged(code):
+        safe = "chưa có mã"
+    else:
+        safe = _html.escape(code)
     return (
         f"🖨️ <b>Thẻ in thiết bị — <code>{safe}</code></b>\n\n"
         f"In ở <b>khổ 100%</b> (300 DPI) để mã QR đúng "
