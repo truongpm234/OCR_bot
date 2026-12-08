@@ -25,7 +25,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import initbot  # noqa: E402
+from telegram.ext import ConversationHandler  # noqa: E402
+from bot import bootstrap, constants, runtime as bot_runtime, states  # noqa: E402
+from bot.handlers import edit_flow, field_picker_flow, find_flow, manual_flow, note_flow, qr_flow, save_core  # noqa: E402
+from bot.services import settings_service  # noqa: E402
+from bot.ui import keyboards  # noqa: E402
+from bot.utils import formatting, kv, shims  # noqa: E402
 from bot.services import top_names_service  # noqa: E402
 
 
@@ -69,7 +74,7 @@ class _Context:
 def _pick(context, index):
     """Tap the suggestion button at ``index`` and return the query."""
     query = _Query(f"name:{index}")
-    asyncio.run(initbot.handle_name_suggestion_callback(_Update(query), context))
+    asyncio.run(edit_flow.handle_name_suggestion_callback(_Update(query), context))
     return query
 
 
@@ -162,7 +167,7 @@ def test_the_name_is_marked_edited():
 
     _pick(context, 0)
 
-    assert "machine_name" in context.user_data[initbot.EDITED_KEYS]
+    assert "machine_name" in context.user_data[constants.EDITED_KEYS]
 
 
 def test_the_prefilled_model_is_marked_edited():
@@ -171,7 +176,7 @@ def test_the_prefilled_model_is_marked_edited():
 
     _pick(context, 0)
 
-    assert "Model" in context.user_data[initbot.EDITED_KEYS]
+    assert "Model" in context.user_data[constants.EDITED_KEYS]
 
 
 def test_an_untouched_model_is_not_marked_edited():
@@ -180,7 +185,7 @@ def test_an_untouched_model_is_not_marked_edited():
 
     _pick(context, 0)
 
-    assert "Model" not in context.user_data.get(initbot.EDITED_KEYS, set())
+    assert "Model" not in context.user_data.get(constants.EDITED_KEYS, set())
 
 
 def test_the_workshop_is_never_marked_edited():
@@ -188,7 +193,7 @@ def test_the_workshop_is_never_marked_edited():
 
     _pick(context, 0)
 
-    assert "Xưởng" not in context.user_data.get(initbot.EDITED_KEYS, set())
+    assert "Xưởng" not in context.user_data.get(constants.EDITED_KEYS, set())
 
 
 # ── The confirmation message tells the operator what happened ───────────────

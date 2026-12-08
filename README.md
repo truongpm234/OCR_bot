@@ -227,14 +227,55 @@ eqparsing/
 │   └── utils/                           # Shared utility routines
 │       ├── __init__.py                  # Utils package init
 │       └── validators.py                # Regex validator for equipment code (validate_mmtb)
-├── bot/                                 # Telegram bot supporting services
+├── bot/                                 # Modular Telegram bot package
 │   ├── __init__.py                      # Bot package init
-│   └── services/                        # Service layer
-│       ├── __init__.py                  # Services package init
-│       ├── duplicate_service.py         # Google Sheets duplicate equipment code check
-│       ├── qr_service.py                # Pure QR label builder (payload, PNG, caption)
-│       ├── sheet_service.py             # Async wrapper for gspread row lookup and append
-│       └── text_utils.py                # Shared text normalisation (single source of truth)
+│   ├── bootstrap.py                     # ApplicationBuilder, handler wiring, lifecycle hooks
+│   ├── config.py                        # Environment loading & endpoint/proxy/path config
+│   ├── constants.py                     # Callback data, field defs, status choices, BOT_COMMANDS
+│   ├── keepalive.py                     # Telegram reachability probe & ASGI /health server
+│   ├── logging_config.py                # Root logging setup
+│   ├── runtime.py                       # Shared sheet_service & duplicate_service singletons
+│   ├── states.py                        # Conversation state constants & BotState enum
+│   ├── handlers/                        # Telegram command, callback, and conversation flows
+│   │   ├── commands.py                  # /start, /help, /hdsd, /list, /top10, /cancel, /ws, /l
+│   │   ├── config_flow.py               # /x structured factory/workshop/location flow
+│   │   ├── edit_flow.py                 # Field-edit callbacks, text input & MMTB warnings
+│   │   ├── errors.py                    # Global Telegram error handler
+│   │   ├── field_picker_flow.py         # Field-picker menu & sequential correction prompts
+│   │   ├── find_flow.py                 # /f, /sua, /edit find-and-update flow
+│   │   ├── manual_flow.py               # /n manual equipment add & model lookup flow
+│   │   ├── multi_image_flow.py          # Multi-image batch OCR collection, review & save
+│   │   ├── note_flow.py                 # Optional NOTE (column G) prompt & input handlers
+│   │   ├── qr_flow.py                   # QR deep-link, /qr (/the), and /qrrefresh flows
+│   │   ├── save_core.py                 # MMTB validation, dedup check & sheet save core
+│   │   └── scan_flow.py                 # Single-image OCR scan & confirmation handlers
+│   ├── services/                        # Service layer
+│   │   ├── __init__.py                  # Services package init
+│   │   ├── duplicate_service.py         # Google Sheets duplicate equipment code check
+│   │   ├── equipment_list_service.py    # /list grouping & pagination formatter
+│   │   ├── label_service.py             # Printable equipment label renderer
+│   │   ├── model_lookup_service.py      # /n model lookup & master list cache
+│   │   ├── name_suggestion_service.py   # Machine-name suggestion ranking & keyboard
+│   │   ├── ocr_client.py                # Async HTTP OCR client & context overrides
+│   │   ├── persistence.py               # Sheet append, label embedding & QR delivery
+│   │   ├── qr_refresh_service.py        # /qrrefresh sheet cell refresh service
+│   │   ├── qr_service.py                # Pure QR label builder (payload, PNG, caption)
+│   │   ├── settings_service.py          # Persistent per-user settings (workshops.json)
+│   │   ├── sheet_image_service.py       # Drive upload & =IMAGE() cell embedding
+│   │   ├── sheet_service.py             # Async wrapper for gspread row lookup and append
+│   │   ├── template_ranking_service.py  # Template usage ranking
+│   │   ├── text_utils.py                # Shared text normalisation (single source of truth)
+│   │   └── top_names_service.py         # Cached machine-name templates tab reader
+│   ├── ui/                              # Keyboards & Vietnamese message templates
+│   │   ├── __init__.py
+│   │   ├── field_picker.py              # Pure field-picker layout & callback parser
+│   │   ├── keyboards.py                 # ReplyKeyboard & InlineKeyboardMarkup builders
+│   │   └── messages.py                  # GUIDE_SECTIONS help content
+│   └── utils/                           # Bot-local utilities
+│       ├── __init__.py
+│       ├── formatting.py                # OCR result, equipment card & batch formatters
+│       ├── kv.py                        # KV lookup, diacritic normalization & position math
+│       └── shims.py                     # _MessageShim adapter for text-based save resume
 ├── failed-test/                         # Benchmark dataset of difficult nameplates
 │   ├── raw.json                         # Ground-truth raw OCR inputs from real factory tags
 │   └── *.jpg                            # Test photo samples
@@ -254,7 +295,7 @@ eqparsing/
 ├── diag_sheet.py                        # Diagnostic script to test Google Sheets connectivity & write
 ├── diagnose_failed_cases.py             # Script comparing old vs new machine name extraction
 ├── diagnose_pipeline.py                 # In-depth diagnostic script isolating pipeline drop-off points
-├── initbot.py                           # Telegram bot daemon entrypoint
+├── initbot.py                           # Thin Telegram bot entrypoint (calls bot.bootstrap.run_bot)
 ├── Procfile                             # Deployment command definition for PaaS runtimes
 ├── render.yaml                          # Render.com Blueprint infrastructure specification
 ├── requirements.txt                     # Production Python package requirements

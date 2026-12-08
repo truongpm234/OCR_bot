@@ -21,7 +21,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import initbot  # noqa: E402
+from bot import bootstrap, constants  # noqa: E402
+from bot.handlers import commands  # noqa: E402
 
 #: Telegram's rule, from ``telegram.ext.CommandHandler``.
 VALID_COMMAND = re.compile(r"^[a-z0-9_]{1,32}$")
@@ -33,7 +34,7 @@ def _registered_command_names():
     Reading the source rather than the live ``Application`` keeps the test
     independent of the network and of the handler-building order.
     """
-    source = Path(initbot.__file__).read_text(encoding="utf-8")
+    source = Path(bootstrap.__file__).read_text(encoding="utf-8")
     names = []
 
     # CommandHandler("x", ...) and CommandHandler(["a", "b"], ...)
@@ -74,7 +75,7 @@ def test_the_accented_alias_is_gone():
 
 def test_the_published_command_menu_is_valid():
     """`set_my_commands` rejects the same characters as the handler."""
-    for command, description in initbot.BOT_COMMANDS:
+    for command, description in constants.BOT_COMMANDS:
         assert VALID_COMMAND.match(command), f"BOT_COMMANDS has invalid {command!r}"
         assert description, f"{command!r} needs a description"
 
@@ -84,4 +85,4 @@ def test_the_handlers_can_actually_be_built():
     from telegram.ext import CommandHandler
 
     for name in _registered_command_names():
-        CommandHandler(name, initbot.top10_cmd)  # must not raise
+        CommandHandler(name, commands.top10_cmd)  # must not raise

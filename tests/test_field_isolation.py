@@ -15,7 +15,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import initbot  # noqa: E402
+from telegram.ext import ConversationHandler  # noqa: E402
+from bot import bootstrap, constants, runtime as bot_runtime, states  # noqa: E402
+from bot.handlers import edit_flow, field_picker_flow, find_flow, manual_flow, note_flow, qr_flow, save_core  # noqa: E402
+from bot.services import settings_service  # noqa: E402
+from bot.ui import keyboards  # noqa: E402
+from bot.utils import formatting, kv, shims  # noqa: E402
+from bot.handlers import field_picker_flow  # noqa: E402
 
 
 def _chat():
@@ -65,23 +71,23 @@ class _Bot:
         return True
 
 
-STATUS_IDX = next(i for i, (_, k) in enumerate(initbot.FIELDS) if k == "status")
+STATUS_IDX = next(i for i, (_, k) in enumerate(constants.FIELDS) if k == "status")
 
 #: A callback whose value differs from the seeded "Đang hoạt động", so the test
 #: can tell "written" from "left alone".
 OTHER_STATUS_CB = next(
-    cb for cb, label in initbot.STATUS_BY_CALLBACK.items() if label != "Đang hoạt động"
+    cb for cb, label in constants.STATUS_BY_CALLBACK.items() if label != "Đang hoạt động"
 )
-OTHER_STATUS = initbot.STATUS_BY_CALLBACK[OTHER_STATUS_CB]
+OTHER_STATUS = constants.STATUS_BY_CALLBACK[OTHER_STATUS_CB]
 
 
 @pytest.fixture
 def no_forward(monkeypatch):
     """Stop the sequential flow from asking for the next field."""
     async def _noop(context, chat_id):
-        return initbot.EDIT_FIELD
+        return states.EDIT_FIELD
 
-    monkeypatch.setattr(initbot, "_ask_next_field", _noop)
+    monkeypatch.setattr(field_picker_flow, "_ask_next_field", _noop)
     return monkeypatch
 
 
@@ -89,9 +95,9 @@ def no_forward(monkeypatch):
 def no_picker(monkeypatch):
     """Stop the menu return from rendering an actual Telegram message."""
     async def _noop(context, chat_id, note=""):
-        return initbot.EDIT_FIELD
+        return states.EDIT_FIELD
 
-    monkeypatch.setattr(initbot, "_back_to_picker", _noop)
+    monkeypatch.setattr(field_picker_flow, "_back_to_picker", _noop)
     return monkeypatch
 
 
@@ -105,7 +111,7 @@ async def test_status_chosen_from_menu_writes_to_status_not_position(no_picker):
     )
 
     update = _chat()(OTHER_STATUS_CB)
-    await initbot.handle_status_callback(update, ctx)
+    await edit_flow.handle_status_callback(update, ctx)
 
     assert ctx.user_data["kv"]["Vị trí"] == "B11-12", "position must be untouched"
     assert ctx.user_data["kv"]["machine_name"] == "MÁY HÀN"
@@ -121,7 +127,7 @@ async def test_sequential_status_flow_still_writes_status(no_forward):
         picker_index=None,
     )
 
-    await initbot.handle_status_callback(_chat()(OTHER_STATUS_CB), ctx)
+    await edit_flow.handle_status_callback(_chat()(OTHER_STATUS_CB), ctx)
 
     assert ctx.user_data["kv"]["status"] == OTHER_STATUS
     assert ctx.user_data["kv"]["machine_name"] == "MÁY HÀN"
@@ -131,7 +137,7 @@ async def test_sequential_status_flow_still_writes_status(no_forward):
 async def test_unknown_status_callback_is_rejected_not_written_as_dash(no_forward):
     ctx = _Context(kv={"status": "Đang hoạt động"}, field_index=STATUS_IDX, picker_index=None)
 
-    await initbot.handle_status_callback(_chat()("status:bogus"), ctx)
+    await edit_flow.handle_status_callback(_chat()("status:bogus"), ctx)
 
     assert ctx.user_data["kv"]["status"] == "Đang hoạt động", "must not become '—'"
 
@@ -170,7 +176,7 @@ async def test_typed_text_only_changes_the_field_being_edited(no_forward):
 
     update.message.reply_text = _reply
 
-    await initbot.handle_field_input(update, ctx)
+    await edit_flow.handle_field_input(update, ctx)
 
     after = ctx.user_data["kv"]
     for field in ("machine_name", "Mã MMTB", "Model", "Xưởng", "status"):
@@ -194,7 +200,7 @@ async def test_typed_machine_name_keeps_its_own_capitalisation(no_forward):
         message = _M()
         effective_user = type("U", (), {"id": 1})()
 
-    await initbot.handle_field_input(_Update(), ctx)
+    await edit_flow.handle_field_input(_Update(), ctx)
 
     assert ctx.user_data["kv"]["machine_name"] == "Máy hàn Ehave CM500"
 
@@ -208,7 +214,7 @@ async def test_chosen_status_survives_until_save(no_forward):
         picker_index=None,
     )
 
-    await initbot.handle_status_callback(_chat()(OTHER_STATUS_CB), ctx)
+    await edit_flow.handle_status_callback(_chat()(OTHER_STATUS_CB), ctx)
 
     # The value is already in kv, i.e. what the save step reads.
     assert ctx.user_data["kv"]["status"] == OTHER_STATUS

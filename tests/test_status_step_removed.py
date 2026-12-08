@@ -15,32 +15,33 @@ from pathlib import Path
 
 import pytest
 
-import initbot
+from bot import bootstrap, constants, states
+from bot.handlers import edit_flow, field_picker_flow, scan_flow
 
 
-SOURCE = Path(initbot.__file__).read_text(encoding="utf-8")
+SOURCE = Path(bootstrap.__file__).read_text(encoding="utf-8")
 
 
 def test_default_status_is_one_of_the_offered_choices():
     """The default must be a value the picker can also produce."""
-    values = {value for _label, _cb, value in initbot.STATUS_CHOICES}
+    values = {value for _label, _cb, value in constants.STATUS_CHOICES}
 
-    assert initbot.DEFAULT_STATUS in values
+    assert constants.DEFAULT_STATUS in values
 
 
 def test_default_status_is_active():
     """The value that needs no follow-up work on the machine."""
-    assert initbot.DEFAULT_STATUS == "Đang hoạt động"
+    assert constants.DEFAULT_STATUS == "Đang hoạt động"
 
 
 def test_select_status_state_is_gone():
     """The state itself was removed, not merely left unreachable."""
-    assert not hasattr(initbot, "SELECT_STATUS")
+    assert not hasattr(states, "SELECT_STATUS")
 
 
 def test_status_choice_handler_is_gone():
     """Dead code would invite someone to wire the broken step back in."""
-    assert not hasattr(initbot, "handle_status_choice")
+    assert not hasattr(edit_flow, "handle_status_choice") and not hasattr(scan_flow, "handle_status_choice")
 
 
 def test_conversation_has_no_status_state():
@@ -63,7 +64,7 @@ def test_conversation_has_no_status_state():
 
 def test_ocr_flow_returns_confirm_result():
     """`handle_engine_choice` must land on confirmation, not a status prompt."""
-    source = inspect.getsource(initbot.handle_engine_choice)
+    source = inspect.getsource(scan_flow.handle_engine_choice)
 
     assert "return CONFIRM_RESULT" in source
     assert "return SELECT_STATUS" not in source
@@ -71,34 +72,34 @@ def test_ocr_flow_returns_confirm_result():
 
 def test_ocr_flow_does_not_ask_for_status():
     """The prompt that started the bug must not be sent any more."""
-    source = inspect.getsource(initbot.handle_engine_choice)
+    source = inspect.getsource(scan_flow.handle_engine_choice)
 
     assert "Chọn trạng thái thiết bị" not in source
 
 
 def test_ocr_flow_fills_the_default_status():
     """A blank status would print "—" in the summary and write an empty cell."""
-    source = inspect.getsource(initbot.handle_engine_choice)
+    source = inspect.getsource(scan_flow.handle_engine_choice)
 
     assert "DEFAULT_STATUS" in source
 
 
 def test_status_picker_still_exists_in_the_correction_loop():
     """Removing the step must not remove the ability to set a status."""
-    source = inspect.getsource(initbot._ask_next_field)
+    source = inspect.getsource(field_picker_flow._ask_next_field)
 
     assert "status_keyboard()" in source
 
 
 def test_status_picker_still_exists_in_the_field_menu():
-    source = inspect.getsource(initbot._prompt_field)
+    source = inspect.getsource(field_picker_flow._prompt_field)
 
     assert "status_keyboard()" in source
 
 
 def test_status_is_still_an_editable_field():
     """The correction loop must still walk over `status`."""
-    keys = [key for _label, key in initbot.FIELDS]
+    keys = [key for _label, key in constants.FIELDS]
 
     assert "status" in keys
 
@@ -109,10 +110,10 @@ def test_status_callback_handler_is_still_registered():
     assert 'pattern="^status:"' in SOURCE
 
 
-@pytest.mark.parametrize("value", [v for _l, _c, v in initbot.STATUS_CHOICES])
+@pytest.mark.parametrize("value", [v for _l, _c, v in constants.STATUS_CHOICES])
 def test_every_choice_is_reachable_by_callback(value):
     """Each offered value maps back from exactly one button."""
-    callbacks = [cb for _l, cb, v in initbot.STATUS_CHOICES if v == value]
+    callbacks = [cb for _l, cb, v in constants.STATUS_CHOICES if v == value]
 
     assert len(callbacks) == 1
-    assert initbot.STATUS_BY_CALLBACK[callbacks[0]] == value
+    assert constants.STATUS_BY_CALLBACK[callbacks[0]] == value

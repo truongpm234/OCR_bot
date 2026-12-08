@@ -7,7 +7,7 @@ không mặc định giữ nguyên và không cần bước confirm field này k
 So the three things that must hold are:
 
 1. Saving never stops for a NOTE question — NOTE is one more entry in the field
-   menu instead (:func:`initbot._show_field_picker`).
+   menu instead (:func:`field_picker_flow._show_field_picker`).
 2. Skipping stores an empty string, so column G is genuinely blank (not the
    string "None", not a placeholder that would look like real data).
 3. A typed note is normalised (one line, capped) and reaches ``kv["note"]``,
@@ -23,7 +23,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import initbot  # noqa: E402
+from telegram.ext import ConversationHandler  # noqa: E402
+from bot import bootstrap, constants, runtime as bot_runtime, states  # noqa: E402
+from bot.handlers import edit_flow, field_picker_flow, find_flow, manual_flow, note_flow, qr_flow, save_core  # noqa: E402
+from bot.services import settings_service  # noqa: E402
+from bot.ui import keyboards  # noqa: E402
+from bot.utils import formatting, kv, shims  # noqa: E402
+from bot.handlers import note_flow  # noqa: E402
 from app.helpers import extract_row_data  # noqa: E402
 
 
@@ -99,10 +105,10 @@ def test_save_does_not_pause_for_a_note():
     ctx = _Context(dict(KV))
     query = _Query()
 
-    asyncio.run(initbot._save_ocr_data(query, ctx, "TELEGRAM_CONFIRM"))
+    asyncio.run(save_core._save_ocr_data(query, ctx, "TELEGRAM_CONFIRM"))
 
     # The step is gone: `_offer_note` / `_NOTE_ASKED` are not involved at all.
-    assert ctx.user_data.get(initbot._NOTE_ASKED) is None
+    assert ctx.user_data.get(constants._NOTE_ASKED) is None
     # The save proceeded: the "Đang lưu" status message was shown.
     assert any("Đang lưu" in t for t, _ in query.edits)
 
@@ -111,7 +117,7 @@ def test_note_question_still_offers_skip_and_write():
     """The standalone NOTE prompt (reused by the menu) keeps both choices."""
     ctx = _Context(dict(KV))
 
-    asyncio.run(initbot._offer_note(ctx, chat_id=42))
+    asyncio.run(note_flow._offer_note(ctx, chat_id=42))
 
     _text, kwargs = ctx.user_data["_sent"][-1]
     buttons = [
@@ -119,10 +125,10 @@ def test_note_question_still_offers_skip_and_write():
         for row in kwargs["reply_markup"].inline_keyboard
         for btn in row
     ]
-    assert initbot.CB_NOTE_WRITE in buttons
-    assert initbot.CB_NOTE_SKIP in buttons
+    assert constants.CB_NOTE_WRITE in buttons
+    assert constants.CB_NOTE_SKIP in buttons
     # No existing note -> no "clear" button.
-    assert initbot.CB_NOTE_CLEAR not in buttons
+    assert constants.CB_NOTE_CLEAR not in buttons
 
 
 def test_clear_button_appears_only_when_a_note_already_exists():
@@ -130,7 +136,7 @@ def test_clear_button_appears_only_when_a_note_already_exists():
     kv["note"] = "đã có ghi chú"
     ctx = _Context(kv)
 
-    asyncio.run(initbot._offer_note(ctx, chat_id=42))
+    asyncio.run(note_flow._offer_note(ctx, chat_id=42))
 
     _text, kwargs = ctx.user_data["_sent"][-1]
     buttons = [
@@ -138,7 +144,7 @@ def test_clear_button_appears_only_when_a_note_already_exists():
         for row in kwargs["reply_markup"].inline_keyboard
         for btn in row
     ]
-    assert initbot.CB_NOTE_CLEAR in buttons
+    assert constants.CB_NOTE_CLEAR in buttons
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -146,7 +152,7 @@ def test_clear_button_appears_only_when_a_note_already_exists():
 # ─────────────────────────────────────────────────────────────────────────────
 def test_skip_stores_an_empty_string(monkeypatch):
     ctx = _Context(dict(KV))
-    update = _Update(callback_data=initbot.CB_NOTE_SKIP)
+    update = _Update(callback_data=constants.CB_NOTE_SKIP)
 
     resumed = {}
 
@@ -154,9 +160,9 @@ def test_skip_stores_an_empty_string(monkeypatch):
         resumed["called"] = True
         return None
 
-    monkeypatch.setattr(initbot, "_resume_save_after_note", _fake_resume)
+    monkeypatch.setattr(note_flow, "_resume_save_after_note", _fake_resume)
 
-    asyncio.run(initbot.handle_note_callback(update, ctx))
+    asyncio.run(note_flow.handle_note_callback(update, ctx))
 
     assert ctx.user_data["kv"]["note"] == "", "an empty string, not None"
     assert resumed.get("called") is True
@@ -177,14 +183,14 @@ def test_clear_wipes_an_existing_note(monkeypatch):
     kv = dict(KV)
     kv["note"] = "ghi chú cũ"
     ctx = _Context(kv)
-    update = _Update(callback_data=initbot.CB_NOTE_CLEAR)
+    update = _Update(callback_data=constants.CB_NOTE_CLEAR)
 
     async def _fake_resume(context, query_or_update, message=None):
         return None
 
-    monkeypatch.setattr(initbot, "_resume_save_after_note", _fake_resume)
+    monkeypatch.setattr(note_flow, "_resume_save_after_note", _fake_resume)
 
-    asyncio.run(initbot.handle_note_callback(update, ctx))
+    asyncio.run(note_flow.handle_note_callback(update, ctx))
 
     assert ctx.user_data["kv"]["note"] == ""
 
@@ -202,12 +208,12 @@ def test_typed_note_is_stored_and_written_to_column_g():
     async def _noop(context, query_or_update, message=None):
         return None
 
-    original = initbot._resume_save_after_note
-    initbot._resume_save_after_note = _noop
+    original = note_flow._resume_save_after_note
+    note_flow._resume_save_after_note = _noop
     try:
-        asyncio.run(initbot.handle_note_input(update, ctx))
+        asyncio.run(note_flow.handle_note_input(update, ctx))
     finally:
-        initbot._resume_save_after_note = original
+        note_flow._resume_save_after_note = original
 
     note = ctx.user_data["kv"]["note"]
     assert note == "Máy kêu to, cần bảo trì"
@@ -223,30 +229,30 @@ def test_dash_means_no_note():
     async def _noop(context, query_or_update, message=None):
         return None
 
-    original = initbot._resume_save_after_note
-    initbot._resume_save_after_note = _noop
+    original = note_flow._resume_save_after_note
+    note_flow._resume_save_after_note = _noop
     try:
-        asyncio.run(initbot.handle_note_input(update, ctx))
+        asyncio.run(note_flow.handle_note_input(update, ctx))
     finally:
-        initbot._resume_save_after_note = original
+        note_flow._resume_save_after_note = original
 
     assert ctx.user_data["kv"]["note"] == ""
 
 
 def test_note_is_collapsed_to_one_line():
-    assert initbot._normalise_note("dòng 1\n\ndòng 2") == "dòng 1 dòng 2"
-    assert initbot._normalise_note("   nhiều    khoảng   trắng   ") == "nhiều khoảng trắng"
+    assert formatting._normalise_note("dòng 1\n\ndòng 2") == "dòng 1 dòng 2"
+    assert formatting._normalise_note("   nhiều    khoảng   trắng   ") == "nhiều khoảng trắng"
 
 
 def test_note_length_is_capped():
-    long_note = "x" * (initbot.NOTE_MAX_LEN + 100)
+    long_note = "x" * (constants.NOTE_MAX_LEN + 100)
 
-    assert len(initbot._normalise_note(long_note)) == initbot.NOTE_MAX_LEN
+    assert len(formatting._normalise_note(long_note)) == constants.NOTE_MAX_LEN
 
 
 def test_empty_input_is_treated_as_no_note():
     """.strip() of whitespace is empty -> stored as empty, not as spaces."""
-    assert initbot._normalise_note("   ") == ""
+    assert formatting._normalise_note("   ") == ""
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -256,14 +262,14 @@ def test_confirmation_card_shows_the_note():
     kv = dict(KV)
     kv["note"] = "thay dầu <b>khẩn</b>"
 
-    text = initbot._format_result_with_note("BASE", kv)
+    text = formatting._format_result_with_note("BASE", kv)
 
     assert "Ghi chú" in text
     assert "&lt;b&gt;khẩn&lt;/b&gt;", "the note must stay HTML-escaped"
 
 
 def test_confirmation_card_is_unchanged_without_a_note():
-    assert initbot._format_result_with_note("BASE", dict(KV)) == "BASE"
+    assert formatting._format_result_with_note("BASE", dict(KV)) == "BASE"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -271,7 +277,7 @@ def test_confirmation_card_is_unchanged_without_a_note():
 # ─────────────────────────────────────────────────────────────────────────────
 def test_note_is_not_in_the_ocr_field_list():
     """NOTE is operator free text, so it must not join the OCR correction loop."""
-    keys = [k for _label, k in initbot.FIELDS]
+    keys = [k for _label, k in constants.FIELDS]
 
-    assert initbot.NOTE_KEY not in keys
-    assert len(initbot.FIELDS) == 6
+    assert constants.NOTE_KEY not in keys
+    assert len(constants.FIELDS) == 6

@@ -17,7 +17,13 @@ warnings.filterwarnings("ignore")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import initbot  # noqa: E402
+from telegram.ext import ConversationHandler  # noqa: E402
+from bot import bootstrap, constants, runtime as bot_runtime, states  # noqa: E402
+from bot.handlers import edit_flow, field_picker_flow, find_flow, manual_flow, note_flow, qr_flow, save_core  # noqa: E402
+from bot.services import settings_service  # noqa: E402
+from bot.ui import keyboards  # noqa: E402
+from bot.utils import formatting, kv, shims  # noqa: E402
+from bot.handlers import field_picker_flow  # noqa: E402
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -26,34 +32,34 @@ import initbot  # noqa: E402
 
 
 def test_unknown_status_is_offered():
-    values = [value for _label, _cb, value in initbot.STATUS_CHOICES]
+    values = [value for _label, _cb, value in constants.STATUS_CHOICES]
     assert "Không xác định" in values
 
-    callbacks = [cb for _label, cb, _value in initbot.STATUS_CHOICES]
+    callbacks = [cb for _label, cb, _value in constants.STATUS_CHOICES]
     assert "status:unknown" in callbacks
 
-    assert initbot.STATUS_BY_CALLBACK["status:unknown"] == "Không xác định"
+    assert constants.STATUS_BY_CALLBACK["status:unknown"] == "Không xác định"
 
 
 def test_every_status_button_fits_telegram_label_limit():
     """Button labels are capped at 64 *bytes*, not characters."""
-    for label, callback, _value in initbot.STATUS_CHOICES:
+    for label, callback, _value in constants.STATUS_CHOICES:
         assert len(label.encode("utf-8")) <= 64, label
         assert len(callback.encode("utf-8")) <= 64, callback
 
 
 def test_status_keyboard_contains_every_choice():
-    keyboard = initbot.status_keyboard()
+    keyboard = keyboards.status_keyboard()
 
     rendered = [button.callback_data for row in keyboard for button in row]
-    expected = [cb for _label, cb, _value in initbot.STATUS_CHOICES]
+    expected = [cb for _label, cb, _value in constants.STATUS_CHOICES]
     assert rendered == expected
 
 
 def test_status_choices_all_distinct():
-    labels = [label for label, _cb, _value in initbot.STATUS_CHOICES]
-    callbacks = [cb for _label, cb, _value in initbot.STATUS_CHOICES]
-    values = [value for _label, _cb, value in initbot.STATUS_CHOICES]
+    labels = [label for label, _cb, _value in constants.STATUS_CHOICES]
+    callbacks = [cb for _label, cb, _value in constants.STATUS_CHOICES]
+    values = [value for _label, _cb, value in constants.STATUS_CHOICES]
 
     assert len(set(labels)) == len(labels)
     assert len(set(callbacks)) == len(callbacks)
@@ -133,13 +139,13 @@ async def test_pick_done_goes_to_summary_without_an_open_field(monkeypatch):
         called["asked_next"] = True
         return "ASK_NEXT"
 
-    monkeypatch.setattr(initbot, "_show_correction_summary", _fake_summary)
-    monkeypatch.setattr(initbot, "_ask_next_field", _fake_ask_next)
+    monkeypatch.setattr(field_picker_flow, "_show_correction_summary", _fake_summary)
+    monkeypatch.setattr(field_picker_flow, "_ask_next_field", _fake_ask_next)
 
     ctx = _Context({"kv": {"Mã MMTB": "B1"}, "field_index": 0})
-    update = _Update(initbot.CB_PICK_DONE)
+    update = _Update(constants.CB_PICK_DONE)
 
-    result = await initbot.handle_pick_callback(update, ctx)
+    result = await edit_flow.handle_pick_callback(update, ctx)
 
     assert result == "SUMMARY"
     assert called.get("summary") is True
@@ -167,10 +173,10 @@ async def test_save_resolves_row_from_sheet_when_index_is_missing(monkeypatch):
         return True
 
     monkeypatch.setattr(
-        initbot.sheet_service, "lookup_row_by_mmtb_raise_errors", _lookup
+        bot_runtime.sheet_service, "lookup_row_by_mmtb_raise_errors", _lookup
     )
-    monkeypatch.setattr(initbot.sheet_service, "update_row_in_sheet", _update_row)
-    monkeypatch.setattr(initbot, "get_user_location", lambda _uid: "")
+    monkeypatch.setattr(bot_runtime.sheet_service, "update_row_in_sheet", _update_row)
+    monkeypatch.setattr(settings_service, "get_user_location", lambda _uid: "")
 
     ctx = _Context(
         {
@@ -180,9 +186,9 @@ async def test_save_resolves_row_from_sheet_when_index_is_missing(monkeypatch):
             # note: no "find_row_index" -- exactly the failing case
         }
     )
-    update = _Update(initbot.CB_FIND_SAVE)
+    update = _Update(constants.CB_FIND_SAVE)
 
-    await initbot.handle_find_save_confirmation(update, ctx)
+    await find_flow.handle_find_save_confirmation(update, ctx)
 
     assert updates["looked_up"] == "B22402081"
     assert updates["row_index"] == 77, "row must be resolved, not None"
@@ -197,15 +203,15 @@ async def test_save_reports_clearly_when_row_cannot_be_found(monkeypatch):
         return None
 
     monkeypatch.setattr(
-        initbot.sheet_service, "lookup_row_by_mmtb_raise_errors", _lookup
+        bot_runtime.sheet_service, "lookup_row_by_mmtb_raise_errors", _lookup
     )
 
     ctx = _Context(
         {"kv": {"Mã MMTB": "KHONGCO"}, "is_find_edit": True, "find_mmtb_code": "KHONGCO"}
     )
-    update = _Update(initbot.CB_FIND_SAVE)
+    update = _Update(constants.CB_FIND_SAVE)
 
-    await initbot.handle_find_save_confirmation(update, ctx)
+    await find_flow.handle_find_save_confirmation(update, ctx)
 
     assert any("Không xác định được dòng" in m for m in ctx.bot.messages)
 
@@ -220,14 +226,14 @@ async def test_find_edit_choice_preserves_row_bookkeeping(monkeypatch):
             "find_mmtb_code": "B22402081",
         }
     )
-    update = _Update(initbot.CB_FIND_EDIT_YES)
+    update = _Update(constants.CB_FIND_EDIT_YES)
 
     async def _fake_picker(context, chat_id, edit_message=None):
         return "PICK"
 
-    monkeypatch.setattr(initbot, "_show_field_picker", _fake_picker)
+    monkeypatch.setattr(field_picker_flow, "_show_field_picker", _fake_picker)
 
-    await initbot.handle_find_edit_choice(update, ctx)
+    await find_flow.handle_find_edit_choice(update, ctx)
 
     assert ctx.user_data["kv"]["Mã MMTB"] == "B22402081"
     assert ctx.user_data["find_row_index"] == 12

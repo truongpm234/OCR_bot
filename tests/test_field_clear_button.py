@@ -25,7 +25,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import initbot  # noqa: E402
+from telegram.ext import ConversationHandler  # noqa: E402
+from bot import bootstrap, constants, runtime as bot_runtime, states  # noqa: E402
+from bot.handlers import edit_flow, field_picker_flow, find_flow, manual_flow, note_flow, qr_flow, save_core  # noqa: E402
+from bot.services import settings_service  # noqa: E402
+from bot.ui import keyboards  # noqa: E402
+from bot.utils import formatting, kv, shims  # noqa: E402
 from bot.ui import field_picker as _picker  # noqa: E402
 
 
@@ -80,11 +85,11 @@ def _buttons(markup):
 
 def _open_field(key):
     """Tap the menu button for ``key`` and return (context, query)."""
-    idx = _picker.field_slot(initbot.PICKER_FIELDS, key)
+    idx = _picker.field_slot(constants.PICKER_FIELDS, key)
     assert idx >= 0, f"{key} is not in the picker"
     context = _Context({"kv": {}})
-    query = _Query(f"{initbot.CB_PICK_PREFIX}{idx}")
-    asyncio.run(initbot.handle_pick_callback(_Update(query), context))
+    query = _Query(f"{constants.CB_PICK_PREFIX}{idx}")
+    asyncio.run(edit_flow.handle_pick_callback(_Update(query), context))
     return context, query
 
 
@@ -94,7 +99,7 @@ def test_clearable_fields_offer_the_button(key):
     _context, query = _open_field(key)
 
     data = [d for _label, d in _buttons(query.markups[-1])]
-    assert initbot.CB_FIELD_CLEAR in data
+    assert constants.CB_FIELD_CLEAR in data
 
 
 def test_status_does_not_offer_the_button():
@@ -102,22 +107,22 @@ def test_status_does_not_offer_the_button():
     _context, query = _open_field("status")
 
     data = [d for _label, d in _buttons(query.markups[-1])]
-    assert initbot.CB_FIELD_CLEAR not in data
+    assert constants.CB_FIELD_CLEAR not in data
 
 
 def test_the_button_label_says_what_it_does():
     _context, query = _open_field("Model")
 
-    labels = [label for label, d in _buttons(query.markups[-1]) if d == initbot.CB_FIELD_CLEAR]
+    labels = [label for label, d in _buttons(query.markups[-1]) if d == constants.CB_FIELD_CLEAR]
     assert labels and "Không có thông tin" in labels[0]
 
 
 # ── What the button does ────────────────────────────────────────────────────
 def test_clearing_blanks_the_field():
     context = _Context({"kv": {"Model": "WRONG_VALUE"}, "picker_index": 2, "field_index": 2})
-    query = _Query(initbot.CB_FIELD_CLEAR)
+    query = _Query(constants.CB_FIELD_CLEAR)
 
-    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+    asyncio.run(edit_flow.handle_field_clear_callback(_Update(query), context))
 
     assert context.user_data["kv"]["Model"] == ""
 
@@ -125,37 +130,37 @@ def test_clearing_blanks_the_field():
 def test_clearing_marks_the_field_edited():
     """Otherwise the sheet update skips the column and the old value survives."""
     context = _Context({"kv": {"Model": "WRONG_VALUE"}, "picker_index": 2, "field_index": 2})
-    query = _Query(initbot.CB_FIELD_CLEAR)
+    query = _Query(constants.CB_FIELD_CLEAR)
 
-    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+    asyncio.run(edit_flow.handle_field_clear_callback(_Update(query), context))
 
-    assert "Model" in context.user_data[initbot.EDITED_KEYS]
+    assert "Model" in context.user_data[constants.EDITED_KEYS]
 
 
 def test_clearing_the_name_works():
     context = _Context({"kv": {"machine_name": "WRONG"}, "picker_index": 0, "field_index": 0})
-    query = _Query(initbot.CB_FIELD_CLEAR)
+    query = _Query(constants.CB_FIELD_CLEAR)
 
-    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+    asyncio.run(edit_flow.handle_field_clear_callback(_Update(query), context))
 
     assert context.user_data["kv"]["machine_name"] == ""
-    assert "machine_name" in context.user_data[initbot.EDITED_KEYS]
+    assert "machine_name" in context.user_data[constants.EDITED_KEYS]
 
 
 def test_clearing_the_position_works():
     context = _Context({"kv": {"Vị trí": "B6-7"}, "picker_index": 4, "field_index": 4})
-    query = _Query(initbot.CB_FIELD_CLEAR)
+    query = _Query(constants.CB_FIELD_CLEAR)
 
-    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+    asyncio.run(edit_flow.handle_field_clear_callback(_Update(query), context))
 
     assert context.user_data["kv"]["Vị trí"] == ""
 
 
 def test_the_message_says_the_field_is_blank():
     context = _Context({"kv": {"Model": "WRONG"}, "picker_index": 2, "field_index": 2})
-    query = _Query(initbot.CB_FIELD_CLEAR)
+    query = _Query(constants.CB_FIELD_CLEAR)
 
-    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+    asyncio.run(edit_flow.handle_field_clear_callback(_Update(query), context))
 
     assert "trống" in query.edits[-1]
 
@@ -164,29 +169,29 @@ def test_the_message_says_the_field_is_blank():
 def test_the_code_is_cleared_to_the_no_code_phrase():
     """An empty column B cannot be told apart from a half-finished row."""
     context = _Context({"kv": {"Mã MMTB": "B22402359"}, "picker_index": 1, "field_index": 1})
-    query = _Query(initbot.CB_FIELD_CLEAR)
+    query = _Query(constants.CB_FIELD_CLEAR)
 
-    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+    asyncio.run(edit_flow.handle_field_clear_callback(_Update(query), context))
 
-    assert context.user_data["kv"]["Mã MMTB"] == initbot.NO_CODE_PLACEHOLDER
+    assert context.user_data["kv"]["Mã MMTB"] == constants.NO_CODE_PLACEHOLDER
 
 
 def test_clearing_the_code_marks_it_edited():
     context = _Context({"kv": {"Mã MMTB": "B22402359"}, "picker_index": 1, "field_index": 1})
-    query = _Query(initbot.CB_FIELD_CLEAR)
+    query = _Query(constants.CB_FIELD_CLEAR)
 
-    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+    asyncio.run(edit_flow.handle_field_clear_callback(_Update(query), context))
 
-    assert "Mã MMTB" in context.user_data[initbot.EDITED_KEYS]
+    assert "Mã MMTB" in context.user_data[constants.EDITED_KEYS]
 
 
 def test_the_code_message_names_the_phrase_that_will_be_saved():
     context = _Context({"kv": {"Mã MMTB": "B22402359"}, "picker_index": 1, "field_index": 1})
-    query = _Query(initbot.CB_FIELD_CLEAR)
+    query = _Query(constants.CB_FIELD_CLEAR)
 
-    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+    asyncio.run(edit_flow.handle_field_clear_callback(_Update(query), context))
 
-    assert initbot.NO_CODE_PLACEHOLDER in query.edits[-1]
+    assert constants.NO_CODE_PLACEHOLDER in query.edits[-1]
 
 
 def test_the_code_button_is_offered_in_manual_add_and_writes_the_phrase():
@@ -204,14 +209,14 @@ def test_the_code_button_is_offered_in_manual_add_and_writes_the_phrase():
 
     context.bot = type("B", (), {"send_message": _capture})()
 
-    asyncio.run(initbot._ask_next_field(context, 42))
+    asyncio.run(field_picker_flow._ask_next_field(context, 42))
 
     buttons = _buttons(sent[-1])
     data = [d for _label, d in buttons]
-    assert initbot.CB_FIELD_CLEAR in data
-    assert initbot.CB_MMTB_BLANK not in data, "the duplicate ⛔ button must be gone"
-    label = [lbl for lbl, d in buttons if d == initbot.CB_FIELD_CLEAR][0]
-    assert initbot.NO_CODE_PLACEHOLDER in label, "the label must say what it writes"
+    assert constants.CB_FIELD_CLEAR in data
+    assert constants.CB_MMTB_BLANK not in data, "the duplicate ⛔ button must be gone"
+    label = [lbl for lbl, d in buttons if d == constants.CB_FIELD_CLEAR][0]
+    assert constants.NO_CODE_PLACEHOLDER in label, "the label must say what it writes"
 
 
 def test_the_clear_button_is_offered_for_the_code_outside_manual_add():
@@ -225,10 +230,10 @@ def test_the_clear_button_is_offered_for_the_code_outside_manual_add():
 
     context.bot = type("B", (), {"send_message": _capture})()
 
-    asyncio.run(initbot._ask_next_field(context, 42))
+    asyncio.run(field_picker_flow._ask_next_field(context, 42))
 
     data = [d for _label, d in _buttons(sent[-1])]
-    assert initbot.CB_FIELD_CLEAR in data
+    assert constants.CB_FIELD_CLEAR in data
 
 
 def test_the_field_menu_offers_the_code_button_in_manual_add():
@@ -246,20 +251,20 @@ def test_the_field_menu_offers_the_code_button_in_manual_add():
 
     context.bot = type("B", (), {"send_message": _capture})()
 
-    asyncio.run(initbot._prompt_field(context, 42, 1))
+    asyncio.run(field_picker_flow._prompt_field(context, 42, 1))
 
     buttons = _buttons(sent[-1])
     data = [d for _label, d in buttons]
-    assert initbot.CB_FIELD_CLEAR in data
-    label = [lbl for lbl, d in buttons if d == initbot.CB_FIELD_CLEAR][0]
-    assert initbot.NO_CODE_PLACEHOLDER in label
+    assert constants.CB_FIELD_CLEAR in data
+    label = [lbl for lbl, d in buttons if d == constants.CB_FIELD_CLEAR][0]
+    assert constants.NO_CODE_PLACEHOLDER in label
 
 
 def test_an_out_of_range_index_does_not_crash():
     context = _Context({"kv": {}, "field_index": 99})
-    query = _Query(initbot.CB_FIELD_CLEAR)
+    query = _Query(constants.CB_FIELD_CLEAR)
 
-    asyncio.run(initbot.handle_field_clear_callback(_Update(query), context))
+    asyncio.run(edit_flow.handle_field_clear_callback(_Update(query), context))
 
     assert "Không xác định" in query.edits[-1]
 
@@ -276,7 +281,7 @@ def test_the_sequential_prompt_offers_the_button():
 
     context.bot = type("B", (), {"send_message": _capture})()
 
-    asyncio.run(initbot._ask_next_field(context, 42))
+    asyncio.run(field_picker_flow._ask_next_field(context, 42))
 
     data = [d for _label, d in _buttons(sent[-1])]
-    assert initbot.CB_FIELD_CLEAR in data
+    assert constants.CB_FIELD_CLEAR in data

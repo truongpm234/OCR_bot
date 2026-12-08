@@ -18,7 +18,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import initbot  # noqa: E402
+from telegram.ext import ConversationHandler  # noqa: E402
+from bot import bootstrap, constants, runtime as bot_runtime, states as bot_states  # noqa: E402
+from bot.handlers import edit_flow, field_picker_flow, find_flow, manual_flow, note_flow, qr_flow, save_core  # noqa: E402
+from bot.services import settings_service  # noqa: E402
+from bot.ui import keyboards  # noqa: E402
+from bot.utils import formatting, kv, shims  # noqa: E402
+from bot.services import persistence, settings_service  # noqa: E402
 from app import helpers  # noqa: E402
 
 
@@ -67,7 +73,7 @@ class _Context:
 # ─────────────────────────────────────────────────────────────────────────────
 def test_message_shim_exposes_from_user_id():
     """The shim is what `_save_ocr_data` receives after a typed note."""
-    shim = initbot._MessageShim(_Message(), from_user=_User())
+    shim = shims._MessageShim(_Message(), from_user=_User())
 
     # Exact line that used to raise:
     #   File "initbot.py", line 1543, in _save_ocr_data
@@ -79,12 +85,12 @@ def test_message_shim_falls_back_to_message_from_user():
     message = _Message()
     message.from_user = _User()
 
-    assert initbot._MessageShim(message).from_user.id == 987654
+    assert shims._MessageShim(message).from_user.id == 987654
 
 
 def test_message_shim_never_lacks_from_user():
     """A message with no user must still not raise on `.from_user.id`."""
-    shim = initbot._MessageShim(_Message())
+    shim = shims._MessageShim(_Message())
 
     assert shim.from_user.id == 0
 
@@ -99,22 +105,22 @@ async def test_save_after_typed_note_reads_from_user(monkeypatch):
         saved["source"] = source
         return [results[0].key_value["Mã MMTB"]]
 
-    monkeypatch.setattr(initbot, "_persist_and_report", _persist)
+    monkeypatch.setattr(persistence, "_persist_and_report", _persist)
     monkeypatch.setattr(
-        initbot, "get_user_location", lambda uid: locations.append(uid) or ""
+        settings_service, "get_user_location", lambda uid: locations.append(uid) or ""
     )
 
     async def _no_duplicate(code):
         return False
 
     monkeypatch.setattr(
-        initbot.duplicate_service, "check_duplication_code", _no_duplicate
+        bot_runtime.duplicate_service, "check_duplication_code", _no_duplicate
     )
 
     async def _noop_embed(context, chat_id, kv, bot_username=""):
         return None
 
-    monkeypatch.setattr(initbot, "_send_equipment_qr", _noop_embed)
+    monkeypatch.setattr(persistence, "_send_equipment_qr", _noop_embed)
 
     ctx = _Context(
         {
@@ -126,7 +132,7 @@ async def test_save_after_typed_note_reads_from_user(monkeypatch):
     update = _Update()
 
     # No exception must escape: the row is already written at this point.
-    await initbot._resume_save_after_note(ctx, update, message=update.message)
+    await note_flow._resume_save_after_note(ctx, update, message=update.message)
 
     assert saved["source"] == "TELEGRAM_CORRECTED_CONFIRM"
     # The operator's real id was used for the location lookup, not a stub.
@@ -219,18 +225,18 @@ async def test_find_save_passes_only_the_edited_keys(monkeypatch):
         return True
 
     monkeypatch.setattr(
-        initbot.sheet_service, "lookup_row_by_mmtb_raise_errors", _lookup
+        bot_runtime.sheet_service, "lookup_row_by_mmtb_raise_errors", _lookup
     )
-    monkeypatch.setattr(initbot.sheet_service, "update_row_in_sheet", _update)
-    monkeypatch.setattr(initbot, "get_user_location", lambda uid: "")
+    monkeypatch.setattr(bot_runtime.sheet_service, "update_row_in_sheet", _update)
+    monkeypatch.setattr(settings_service, "get_user_location", lambda uid: "")
 
     async def _noop(context, chat_id, kv, bot_username=""):
         return None
 
-    monkeypatch.setattr(initbot, "_send_equipment_qr", _noop)
+    monkeypatch.setattr(persistence, "_send_equipment_qr", _noop)
 
     class _Q:
-        data = initbot.CB_FIND_SAVE
+        data = constants.CB_FIND_SAVE
         from_user = _User()
         message = _Message()
 
@@ -256,7 +262,7 @@ async def test_find_save_passes_only_the_edited_keys(monkeypatch):
         }
     )
 
-    await initbot.handle_find_save_confirmation(_U(), ctx)
+    await find_flow.handle_find_save_confirmation(_U(), ctx)
 
     assert captured["row_index"] == 12
     assert captured["changed_keys"] == ["Vị trí"]
@@ -268,7 +274,7 @@ async def test_find_save_passes_only_the_edited_keys(monkeypatch):
 def test_picker_offers_note_as_one_more_field():
     kv = {"machine_name": "MÁY HÀN", "note": "thay dầu"}
 
-    rows = initbot._picker_markup(kv).inline_keyboard
+    rows = keyboards._picker_markup(kv).inline_keyboard
     texts = [btn.text for row in rows for btn in row]
 
     assert any("Ghi chú" in t and "thay dầu" in t for t in texts)
@@ -278,11 +284,11 @@ def test_picker_offers_note_as_one_more_field():
 
 def test_note_slot_is_not_in_the_sequential_fields():
     """The OCR review must not stop to ask for a note."""
-    keys = [key for _label, key in initbot.FIELDS]
+    keys = [key for _label, key in constants.FIELDS]
 
-    assert initbot.NOTE_KEY not in keys
+    assert constants.NOTE_KEY not in keys
     # ...but it *is* addressable from the menu.
-    assert initbot._picker_slot_key(len(initbot.FIELDS)) == initbot.NOTE_KEY
+    assert keyboards._picker_slot_key(len(constants.FIELDS)) == constants.NOTE_KEY
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -358,11 +364,11 @@ async def test_typed_note_in_the_menu_returns_to_the_menu():
         }
     )
 
-    state = await initbot.handle_note_input(_Update("đã sửa đầu máy"), ctx)
+    state = await note_flow.handle_note_input(_Update("đã sửa đầu máy"), ctx)
 
-    assert state == initbot.EDIT_PICK, "a menu note edit must return to the menu"
+    assert state == bot_states.EDIT_PICK, "a menu note edit must return to the menu"
     assert ctx.user_data["kv"]["note"] == "đã sửa đầu máy"
-    assert ctx.user_data[initbot.EDITED_KEYS] == {"note"}
+    assert ctx.user_data[constants.EDITED_KEYS] == {"note"}
     # The machine name was not touched.
     assert ctx.user_data["kv"]["machine_name"] == "MÁY HÀN"
 
@@ -424,8 +430,8 @@ def test_edit_pick_state_handles_note_callbacks():
     from telegram import Update
     from telegram.ext import CallbackQueryHandler
 
-    states = initbot.conv_handler.states
-    handlers = states.get(initbot.EDIT_PICK) or []
+    states = bootstrap.conv_handler.states
+    handlers = states.get(bot_states.EDIT_PICK) or []
 
     note_handlers = [
         h for h in handlers
@@ -444,7 +450,7 @@ def test_edit_pick_state_handles_note_callbacks():
     ],
 )
 def test_one_tap_note_presets_write_the_expected_phrase(callback, expected):
-    assert initbot.NOTE_PRESETS[callback] == expected
+    assert constants.NOTE_PRESETS[callback] == expected
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -489,12 +495,12 @@ async def test_successful_save_sends_the_label_and_embeds_it(monkeypatch):
         calls["row_number"] = row_number
         return True
 
-    monkeypatch.setattr(initbot, "_persist_and_report", _persist)
+    monkeypatch.setattr(persistence, "_persist_and_report", _persist)
     monkeypatch.setattr(
-        initbot.duplicate_service, "check_duplication_code", _no_duplicate
+        bot_runtime.duplicate_service, "check_duplication_code", _no_duplicate
     )
-    monkeypatch.setattr(initbot, "_send_equipment_qr", _label)
-    monkeypatch.setattr(initbot, "get_user_location", lambda uid: "")
+    monkeypatch.setattr(persistence, "_send_equipment_qr", _label)
+    monkeypatch.setattr(settings_service, "get_user_location", lambda uid: "")
 
     ctx = _Context(
         {
@@ -505,7 +511,7 @@ async def test_successful_save_sends_the_label_and_embeds_it(monkeypatch):
     )
     update = _Update()
 
-    await initbot._resume_save_after_note(ctx, update, message=update.message)
+    await note_flow._resume_save_after_note(ctx, update, message=update.message)
 
     assert calls["label"] == 1, "the label/QR step must run after a successful save"
 
