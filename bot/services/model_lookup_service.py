@@ -22,6 +22,14 @@ from app.config import (
     GOOGLE_SHEETS_TOP_TAB_NAME,
 )
 from app.helpers import _cell, get_gspread_client
+from bot.services.model_match import (
+    MAX_SUGGESTIONS,
+    MatchResult,
+    ModelIndex,
+    build_index,
+    canonical_existing,
+    find_matches as match_models,
+)
 from bot.services.text_utils import truncate_bytes
 
 logger = logging.getLogger(__name__)
@@ -38,8 +46,8 @@ MASTER_SHEET_INDEX = 1
 #: Header row written only if the master tab is completely empty.
 MASTER_HEADER = ["TÊN MÁY", "MODEL", "XƯỞNG", "GHI CHÚ"]
 
-#: Cap for partial-match suggestion buttons.
-MAX_MODEL_MATCHES = 8
+#: Cap for suggestion buttons (prefix / fuzzy / collisions).
+MAX_MODEL_MATCHES = MAX_SUGGESTIONS
 
 #: Telegram visual/byte cap for suggestion button labels.
 MAX_BUTTON_LABEL = 64
@@ -52,6 +60,9 @@ _WHITESPACE_RE = re.compile(r"\s+")
 #: In-memory cache of ``[{"model": ..., "name": ...}, ...]``.
 #: ``None`` means not loaded yet; ``[]`` is a valid cached empty sheet.
 _cache: Optional[List[Dict[str, str]]] = None
+
+#: Lookup index rebuilt whenever ``_cache`` is replaced.
+_index: Optional[ModelIndex] = None
 
 #: Serializes concurrent reads/appends during ``append_model`` and cache updates.
 _write_lock = threading.Lock()
@@ -79,8 +90,10 @@ def parse_model_master_rows(values: Sequence[Sequence[str]]) -> List[Dict[str, s
     """Parse raw ``get_all_values()`` rows into ``[{"model", "name"}, ...]``.
 
     Row 1 is treated as the header and skipped. Rows missing either a machine
-    name (column A) or a model (column B) are skipped. Duplicate models
-    (under :func:`normalize_model`) keep the first occurrence.
+    name (column A) or a model (column B) are skipped. Identical
+    ``(collapsed model, collapsed name)`` pairs keep the first occurrence.
+    Rows that only collide after :func:`canonical` are kept — the matcher
+    will show them as buttons instead of auto-picking.
     """
     if not values or len(values) < 2:
         return []
@@ -95,10 +108,10 @@ def parse_model_master_rows(values: Sequence[Sequence[str]]) -> List[Dict[str, s
         if not name or not model:
             continue
 
-        norm_key = normalize_model(model)
-        if not norm_key or norm_key in seen:
+        ident = (model, name)
+        if ident in seen:
             continue
-        seen.add(norm_key)
+        seen.add(ident)
 
         entries.append({"model": model, "name": name})
 
@@ -110,51 +123,35 @@ def find_matches(
     master_entries: Sequence[Dict[str, str]],
     *,
     limit: int = MAX_MODEL_MATCHES,
-) -> Tuple[str, Optional[Dict[str, str]], List[Dict[str, str]]]:
-    """Look up ``user_input`` in ``master_entries``.
+    index: Optional[ModelIndex] = None,
+) -> MatchResult:
+    """Look up ``user_input`` in ``master_entries`` (format-tolerant).
 
-    Returns ``(kind, exact_entry, partial_matches)`` where ``kind`` is one of:
-    - ``"empty"``: input was empty or whitespace-only
-    - ``"exact"``: normalized input exactly matches a master model
-    - ``"partial"``: bidirectional contains matches exist, ranked & capped
-    - ``"none"``: no exact or partial matches found
+    See :func:`bot.services.model_match.find_matches` for the tier rules.
+    Auto-fill only when ``result.kind == "exact"``.
     """
-    norm_input = normalize_model(user_input)
-    if not norm_input:
-        return "empty", None, []
+    return match_models(
+        user_input,
+        master_entries,
+        index=index if index is not None else _index_for(master_entries),
+        limit=limit,
+    )
 
-    if not master_entries:
-        return "none", None, []
 
-    partials: List[Tuple[Tuple[int, int, str], Dict[str, str]]] = []
-    for entry in master_entries:
-        model = entry.get("model") or ""
-        name = entry.get("name") or ""
-        norm_key = normalize_model(model)
-        if not norm_key or not name:
-            continue
+def _index_for(master_entries: Sequence[Dict[str, str]]) -> Optional[ModelIndex]:
+    """Reuse the cached index when ``master_entries`` is that cache."""
+    if _index is not None and _cache is not None and master_entries is _cache:
+        return _index
+    if _index is not None and _cache is not None and list(master_entries) == _cache:
+        return _index
+    return None
 
-        if norm_key == norm_input:
-            return "exact", {"model": model, "name": name}, []
 
-        if norm_input in norm_key or norm_key in norm_input:
-            if norm_key.startswith(norm_input):
-                tier = 0
-            elif norm_input.startswith(norm_key):
-                tier = 1
-            elif norm_input in norm_key:
-                tier = 2
-            else:
-                tier = 3
-            rank_key = (tier, abs(len(norm_key) - len(norm_input)), norm_key)
-            partials.append((rank_key, {"model": model, "name": name}))
-
-    if not partials:
-        return "none", None, []
-
-    partials.sort(key=lambda item: item[0])
-    cap = max(0, limit)
-    return "partial", None, [entry for _rank, entry in partials[:cap]]
+def _store_cache(entries: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    global _cache, _index
+    _cache = entries
+    _index = build_index(entries)
+    return list(_cache)
 
 
 def model_suggestion_label(entry: Dict[str, str]) -> str:
@@ -176,11 +173,14 @@ def build_model_keyboard(
     suggestions: Sequence[Dict[str, str]],
     user_input_model: str,
     seq: int,
+    *,
+    include_add: bool = True,
 ) -> List[List[Tuple[str, str]]]:
     """Build inline keyboard rows of ``(label, callback_data)``.
 
     Callback data carries only short action codes and list indices (never the
     model string itself), staying well within Telegram's 64-byte limit.
+    Suggestion labels use the sheet's original model string.
     """
     rows: List[List[Tuple[str, str]]] = []
     for idx, entry in enumerate(suggestions):
@@ -188,8 +188,9 @@ def build_model_keyboard(
             [(model_suggestion_label(entry), f"{CB_MODEL_PREFIX}p:{seq}:{idx}")]
         )
 
-    add_label = truncate_bytes(f"➕ Thêm model {user_input_model}", 96)
-    rows.append([(add_label, f"{CB_MODEL_PREFIX}a:{seq}")])
+    if include_add:
+        add_label = truncate_bytes(f"➕ Thêm model {user_input_model}", 96)
+        rows.append([(add_label, f"{CB_MODEL_PREFIX}a:{seq}")])
     rows.append([("⏭️ Bỏ qua (không có model)", f"{CB_MODEL_PREFIX}s:{seq}")])
     rows.append(
         [
@@ -296,24 +297,25 @@ def load_cached(force: bool = False) -> List[Dict[str, str]]:
 
     entries = read_model_master()
     with _write_lock:
-        _cache = entries
-        return list(_cache)
+        return _store_cache(entries)
 
 
 def clear_cache() -> None:
-    """Clear the in-memory model master cache."""
-    global _cache
+    """Clear the in-memory model master cache and its lookup index."""
+    global _cache, _index
     with _write_lock:
         _cache = None
+        _index = None
 
 
 def append_model(model: str, name: str) -> Dict[str, Any]:
     """Append a new ``(model, name)`` pair to worksheet index 1 and update the cache.
 
     Re-reads the sheet under ``_write_lock`` before appending so concurrent users
-    adding the same normalized model cannot produce duplicate rows. Never raises
-    on Sheets API failures; returns a status dict instead so the caller can
-    warn the operator and still continue the manual-add flow.
+    adding the same canonical model cannot produce duplicate rows. Existing
+    sheet model strings are never rewritten. Never raises on Sheets API
+    failures; returns a status dict instead so the caller can warn the
+    operator and still continue the manual-add flow.
     """
     global _cache
 
@@ -343,33 +345,35 @@ def append_model(model: str, name: str) -> Dict[str, Any]:
             "error": "Không kết nối được Google Sheets",
         }
 
-    norm_target = normalize_model(clean_model)
-
     try:
         with _write_lock:
             worksheet = _open_master_worksheet(client, for_write=True)
             values = worksheet.get_all_values()
             entries = parse_model_master_rows(values)
 
-            for existing in entries:
-                if normalize_model(existing["model"]) == norm_target:
-                    _cache = entries
-                    logger.info(
-                        f"[MODEL_LOOKUP] Duplicate model '{clean_model}' already present — skipping append"
-                    )
-                    return {
-                        "saved": False,
-                        "duplicate": True,
-                        "model": clean_model,
-                        "name": clean_name,
-                        "existing": existing,
-                    }
+            existing_hits = canonical_existing(clean_model, entries)
+            if existing_hits:
+                existing = existing_hits[0]
+                _store_cache(entries)
+                logger.info(
+                    "[MODEL_LOOKUP] Duplicate canonical model %r matches sheet %r — skipping append",
+                    clean_model,
+                    existing.get("model"),
+                )
+                return {
+                    "saved": False,
+                    "duplicate": True,
+                    "model": clean_model,
+                    "name": clean_name,
+                    "existing": existing,
+                    "existing_all": existing_hits,
+                }
 
             if not values:
                 worksheet.append_row(MASTER_HEADER, table_range="A1:D1")
 
             worksheet.append_row([clean_name, clean_model], table_range="A1:B1")
-            _cache = entries + [{"model": clean_model, "name": clean_name}]
+            _store_cache(entries + [{"model": clean_model, "name": clean_name}])
 
         try:
             from bot.services import top_names_service

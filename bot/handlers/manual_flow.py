@@ -124,11 +124,12 @@ async def handle_manual_model_input(
         return MANUAL_ENTER_MODEL
 
     master_entries = await asyncio.to_thread(_model_lookup.load_cached)
-    kind, exact_entry, suggestions = _model_lookup.find_matches(
-        user_input_model, master_entries
-    )
+    result = _model_lookup.find_matches(user_input_model, master_entries)
+    kind = result.kind
+    exact_entry = result.exact_entry
+    suggestions = result.suggestions
 
-    # Trường hợp user nhập đúng model -> tự động set name theo model
+    # Tier 1, single canonical hit: auto-fill using the sheet's original model.
     if kind == "exact" and exact_entry is not None:
         _apply_resolved_model(context, exact_entry["model"], exact_entry["name"])
         await update.message.reply_text(
@@ -138,13 +139,16 @@ async def handle_manual_model_input(
         )
         return await field_picker_flow._ask_next_field(context, update.message.chat_id)
 
-    # Trường hợp user_input có model không có trong list
+    # Tier 1 collision / Tier 2 / Tier 3: buttons only, never auto-pick.
     seq = context.user_data.get("manual_model_seq", 0) + 1
     context.user_data["manual_model_seq"] = seq
     context.user_data["manual_model_suggestions"] = suggestions
     context.user_data["manual_pending_model"] = user_input_model
 
-    kb_rows = _model_lookup.build_model_keyboard(suggestions, user_input_model, seq)
+    include_add = True
+    kb_rows = _model_lookup.build_model_keyboard(
+        suggestions, user_input_model, seq, include_add=include_add
+    )
     markup = InlineKeyboardMarkup(
         [
             [InlineKeyboardButton(label, callback_data=cb) for label, cb in row]
@@ -253,6 +257,34 @@ async def handle_manual_model_callback(
             return MANUAL_ENTER_MODEL
 
         await query.answer()
+        existing = await asyncio.to_thread(
+            lambda: _model_lookup.canonical_existing(
+                pending_model, _model_lookup.load_cached()
+            )
+        )
+        if existing:
+            context.user_data["manual_model_suggestions"] = existing
+            kb_rows = _model_lookup.build_model_keyboard(
+                existing, pending_model, seq, include_add=False
+            )
+            markup = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton(label, callback_data=cb) for label, cb in row]
+                    for row in kb_rows
+                ]
+            )
+            labels = ", ".join(
+                f"<code>{html.escape(e['model'])}</code>" for e in existing[:10]
+            )
+            await query.edit_message_text(
+                f"ℹ️ Model <code>{html.escape(pending_model)}</code> đã có trong "
+                f"bảng mẫu (cùng ký tự sau khi chuẩn hoá): {labels}.\n\n"
+                "Chọn model có sẵn bên dưới — không tạo dòng trùng.",
+                reply_markup=markup,
+                parse_mode="HTML",
+            )
+            return MANUAL_ENTER_MODEL
+
         await query.edit_message_text(
             f"➕ <b>Thêm model mới:</b> <code>{html.escape(pending_model)}</code>\n\n"
             "✏️ Nhập <b>tên thiết bị</b> cho model này (gửi /cancel để huỷ):",
@@ -281,18 +313,26 @@ async def handle_manual_name_input(
         )
         return MANUAL_ENTER_NAME
 
-    _apply_resolved_model(context, pending_model, machine_name)
     result = await asyncio.to_thread(
         _model_lookup.append_model, pending_model, machine_name
     )
 
-    safe_model = html.escape(pending_model)
-    safe_name = html.escape(machine_name)
+    saved_model = pending_model
+    saved_name = machine_name
+    if result.get("duplicate") and result.get("existing"):
+        saved_model = result["existing"]["model"]
+        saved_name = result["existing"]["name"]
+
+    _apply_resolved_model(context, saved_model, saved_name)
+
+    safe_model = html.escape(saved_model)
+    safe_name = html.escape(saved_name)
     if result.get("saved"):
         msg = f"✔️ Đã lưu model mới: <code>{safe_model}</code> → <b>{safe_name}</b>"
     elif result.get("duplicate"):
         msg = (
-            f"ℹ️ Model <code>{safe_model}</code> đã có trong bảng mẫu. "
+            f"ℹ️ Model <code>{html.escape(pending_model)}</code> đã có trong bảng mẫu "
+            f"dưới dạng <code>{safe_model}</code>. "
             f"Tiếp tục với tên: <b>{safe_name}</b>"
         )
     else:
