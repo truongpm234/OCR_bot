@@ -144,6 +144,46 @@ async def test_case_a_exact_match_skips_name_and_model_steps(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_separator_and_case_variants_autofill_sheet_original(monkeypatch):
+    monkeypatch.setattr(
+        msvc,
+        "load_cached",
+        lambda force=False: [{"model": "HKMG-500", "name": "Máy hàn HKMG500"}],
+    )
+
+    ctx = _Context()
+    await manual_flow.new_manual_cmd(_Update("/n"), ctx)
+
+    u = _Update("hkmg 500")
+    state = await manual_flow.handle_manual_model_input(u, ctx)
+
+    assert state == states.EDIT_FIELD
+    assert ctx.user_data["kv"]["Model"] == "HKMG-500"
+    assert ctx.user_data["kv"]["machine_name"] == "Máy hàn HKMG500"
+    assert "HKMG-500" in u.message.sent[-1]
+
+
+@pytest.mark.asyncio
+async def test_prefix_match_never_autofills_even_with_one_hit(monkeypatch):
+    monkeypatch.setattr(
+        msvc,
+        "load_cached",
+        lambda force=False: [{"model": "HKMG500PRO", "name": "Máy hàn Pro"}],
+    )
+
+    ctx = _Context()
+    await manual_flow.new_manual_cmd(_Update("/n"), ctx)
+    u = _Update("HKMG500")
+    state = await manual_flow.handle_manual_model_input(u, ctx)
+
+    assert state == states.MANUAL_ENTER_MODEL
+    assert "machine_name" not in ctx.user_data["kv"]
+    buttons = _button_callbacks(u.message.markups[-1])
+    assert any("HKMG500PRO" in lbl for lbl, _ in buttons)
+    assert any("Thêm model HKMG500" in lbl for lbl, _ in buttons)
+
+
+@pytest.mark.asyncio
 async def test_case_b_partial_match_pick_fills_name_and_continues(monkeypatch):
     monkeypatch.setattr(
         msvc,
@@ -238,6 +278,38 @@ async def test_case_c_unknown_model_add_writes_sheet_and_updates_cache(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_add_model_blocked_when_canonical_row_already_exists(monkeypatch):
+    monkeypatch.setattr(
+        msvc,
+        "load_cached",
+        lambda force=False: [
+            {"model": "AB-123", "name": "Máy gạch"},
+            {"model": "AB123", "name": "Máy liền"},
+        ],
+    )
+
+    ctx = _Context()
+    await manual_flow.new_manual_cmd(_Update("/n"), ctx)
+
+    # Canonical collision -> buttons, never auto-pick
+    u1 = _Update("ab_123")
+    state = await manual_flow.handle_manual_model_input(u1, ctx)
+    assert state == states.MANUAL_ENTER_MODEL
+    assert "machine_name" not in ctx.user_data["kv"]
+    buttons = _button_callbacks(u1.message.markups[-1])
+    assert any("AB-123" in lbl for lbl, _ in buttons)
+    assert any("AB123" in lbl for lbl, _ in buttons)
+    add_cb = [cb for lbl, cb in buttons if "Thêm model" in lbl][0]
+
+    msg_id = ctx.user_data["manual_model_msg_id"]
+    cb_u = _CallbackUpdate(add_cb, message_id=msg_id)
+    state = await manual_flow.handle_manual_model_callback(cb_u, ctx)
+    assert state == states.MANUAL_ENTER_MODEL
+    assert "machine_name" not in ctx.user_data["kv"]
+    assert any("đã có" in text.lower() for text in cb_u.callback_query.edits)
+
+
+@pytest.mark.asyncio
 async def test_api_error_on_append_still_continues_flow(monkeypatch):
     monkeypatch.setattr(msvc, "load_cached", lambda force=False: [])
     monkeypatch.setattr(
@@ -272,8 +344,8 @@ async def test_stale_button_from_earlier_search_is_ignored(monkeypatch):
         msvc,
         "load_cached",
         lambda force=False: [
-            {"model": "HK-1", "name": "Máy 1"},
-            {"model": "CM-2", "name": "Máy 2"},
+            {"model": "HK-100", "name": "Máy 1"},
+            {"model": "CM-200", "name": "Máy 2"},
         ],
     )
 
@@ -281,13 +353,13 @@ async def test_stale_button_from_earlier_search_is_ignored(monkeypatch):
     await manual_flow.new_manual_cmd(_Update("/n"), ctx)
 
     # Search 1
-    u1 = _Update("HK")
+    u1 = _Update("HK-10")
     await manual_flow.handle_manual_model_input(u1, ctx)
-    old_cb = [cb for lbl, cb in _button_callbacks(u1.message.markups[-1]) if "HK-1" in lbl][0]
+    old_cb = [cb for lbl, cb in _button_callbacks(u1.message.markups[-1]) if "HK-100" in lbl][0]
     old_msg_id = ctx.user_data["manual_model_msg_id"]
 
     # Search 2 supersedes Search 1
-    u2 = _Update("CM")
+    u2 = _Update("CM-20")
     await manual_flow.handle_manual_model_input(u2, ctx)
 
     # Tapping old_cb from Search 1 must NOT apply CM-2

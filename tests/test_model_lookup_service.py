@@ -53,8 +53,11 @@ def test_parse_model_master_rows_skips_header_blanks_and_dups_uncapped():
 
     parsed = svc.parse_model_master_rows(rows)
 
-    assert len(parsed) == 16  # no 10-row cap
+    # Header/blanks skipped; the case-variant of HKMG500 is kept (canonical
+    # collision, not a byte-identical duplicate).
+    assert len(parsed) == 17  # no 10-row cap
     assert parsed[0] == {"model": "HKMG500", "name": "Máy hàn HKMG500"}
+    assert parsed[1] == {"model": "hkmg500", "name": "Duplicate Lower"}
 
 
 # ── Matching: exact, partial, none, diacritics, ranking, cap ──────────────────
@@ -62,7 +65,10 @@ def test_parse_model_master_rows_skips_header_blanks_and_dups_uncapped():
 
 def test_find_matches_empty_input():
     master = _master(("HKMG500", "Máy hàn"))
-    assert svc.find_matches("   ", master) == ("empty", None, [])
+    result = svc.find_matches("   ", master)
+    assert result.kind == "empty"
+    assert result.exact_entry is None
+    assert result.suggestions == []
 
 
 def test_find_matches_exact_match_case_space_and_special_chars():
@@ -73,6 +79,14 @@ def test_find_matches_exact_match_case_space_and_special_chars():
     kind, exact, partial = svc.find_matches("  ttc-500t  /  a ", master)
     assert kind == "exact"
     assert exact == {"model": "TTC-500T / A", "name": "Máy hàn CO2 Tân Thành"}
+    assert partial == []
+
+
+def test_find_matches_exact_ignores_separator_differences():
+    master = _master(("AB-123", "Máy A"), ("HKMG500", "Máy hàn Mig"))
+    kind, exact, partial = svc.find_matches("ab 123", master)
+    assert kind == "exact"
+    assert exact == {"model": "AB-123", "name": "Máy A"}
     assert partial == []
 
 
@@ -115,16 +129,23 @@ def test_find_matches_reverse_contains_when_input_is_longer_than_key():
     assert [e["model"] for e in partial] == ["CM500", "500"]
 
 
-def test_find_matches_caps_results_for_short_input():
-    master = _master(*[(f"M-{i:02d}", f"Máy {i}") for i in range(25)])
-    kind, _exact, partial = svc.find_matches("M", master)
+def test_find_matches_caps_results_and_rejects_tiny_input():
+    master = _master(*[(f"MOD-{i:02d}", f"Máy {i}") for i in range(25)])
+    tiny = svc.find_matches("M", master)
+    assert tiny.kind == "none"
+    assert tiny.suggestions == []
+
+    kind, _exact, partial = svc.find_matches("MOD", master)
     assert kind == "partial"
-    assert len(partial) == svc.MAX_MODEL_MATCHES == 8
+    assert len(partial) == svc.MAX_MODEL_MATCHES == 10
 
 
 def test_find_matches_no_match():
     master = _master(("HKMG500", "Máy hàn"))
-    assert svc.find_matches("UNKNOWN-999", master) == ("none", None, [])
+    result = svc.find_matches("UNKNOWN-999", master)
+    assert result.kind == "none"
+    assert result.exact_entry is None
+    assert result.suggestions == []
 
 
 # ── Keyboard & Callback data ──────────────────────────────────────────────────
@@ -210,6 +231,13 @@ def test_append_model_prevents_duplicates_on_recheck(monkeypatch):
     res = svc.append_model("  hkmg-500 ", "Tên khác")
     assert res["saved"] is False
     assert res["duplicate"] is True
+    assert appends == []
+
+    # Same letters/digits with a different separator must not create a row.
+    res2 = svc.append_model("HKMG500", "Tên khác nữa")
+    assert res2["saved"] is False
+    assert res2["duplicate"] is True
+    assert res2["existing"]["model"] == "HKMG-500"
     assert appends == []
 
 
