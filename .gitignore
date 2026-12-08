@@ -53,3 +53,5 @@ scratch/*.log
 .coverage
 htmlcov/
 
+prompt.txt
+

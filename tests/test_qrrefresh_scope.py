@@ -22,7 +22,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import initbot  # noqa: E402
+from telegram.ext import ConversationHandler  # noqa: E402
+from bot import bootstrap, constants, runtime as bot_runtime, states  # noqa: E402
+from bot.handlers import edit_flow, field_picker_flow, find_flow, manual_flow, note_flow, qr_flow, save_core  # noqa: E402
+from bot.services import settings_service  # noqa: E402
+from bot.ui import keyboards  # noqa: E402
+from bot.utils import formatting, kv, shims  # noqa: E402
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -94,7 +99,7 @@ def refresh_calls(monkeypatch):
             "error": None,
         }
 
-    monkeypatch.setattr(initbot.sheet_service, "refresh_qr_cells", fake_refresh)
+    monkeypatch.setattr(bot_runtime.sheet_service, "refresh_qr_cells", fake_refresh)
     return calls
 
 
@@ -106,7 +111,7 @@ async def test_command_without_a_code_asks_for_the_scope(refresh_calls):
     """No argument must not start a whole-sheet refresh on its own."""
     update = _Update("/qrrefresh")
 
-    await initbot.qrrefresh_cmd(update, _Context())
+    await qr_flow.qrrefresh_cmd(update, _Context())
 
     assert refresh_calls == [], "nothing may run before the operator chooses"
     assert len(update.message.sent) == 1
@@ -119,7 +124,7 @@ async def test_command_with_a_code_refreshes_that_machine_only(refresh_calls):
     """Passing a code skips the question — the operator already answered it."""
     update = _Update("/qrrefresh B22402081")
 
-    await initbot.qrrefresh_cmd(update, _Context(args=["B22402081"]))
+    await qr_flow.qrrefresh_cmd(update, _Context(args=["B22402081"]))
 
     assert refresh_calls == ["B22402081"]
 
@@ -128,7 +133,7 @@ async def test_command_with_a_code_refreshes_that_machine_only(refresh_calls):
 async def test_command_with_a_code_does_not_show_the_picker(refresh_calls):
     update = _Update("/qrrefresh B22402081")
 
-    await initbot.qrrefresh_cmd(update, _Context(args=["B22402081"]))
+    await qr_flow.qrrefresh_cmd(update, _Context(args=["B22402081"]))
 
     assert not any("Tất cả dòng" in text for text in update.message.sent)
 
@@ -138,33 +143,33 @@ async def test_command_with_a_code_does_not_show_the_picker(refresh_calls):
 # ─────────────────────────────────────────────────────────────────────────────
 @pytest.mark.asyncio
 async def test_all_button_refreshes_the_whole_sheet(refresh_calls):
-    update = _CallbackUpdate(initbot.CB_QRREFRESH_ALL)
+    update = _CallbackUpdate(constants.CB_QRREFRESH_ALL)
 
-    state = await initbot.handle_qrrefresh_scope_callback(update, _Context())
+    state = await qr_flow.handle_qrrefresh_scope_callback(update, _Context())
 
     assert refresh_calls == [None], "None means every row"
-    assert state == initbot.ConversationHandler.END
+    assert state == ConversationHandler.END
 
 
 @pytest.mark.asyncio
 async def test_one_button_asks_for_the_code(refresh_calls):
-    update = _CallbackUpdate(initbot.CB_QRREFRESH_ONE)
+    update = _CallbackUpdate(constants.CB_QRREFRESH_ONE)
 
-    state = await initbot.handle_qrrefresh_scope_callback(update, _Context())
+    state = await qr_flow.handle_qrrefresh_scope_callback(update, _Context())
 
     assert refresh_calls == [], "nothing runs until a code is typed"
-    assert state == initbot.QRREFRESH_ENTER_CODE
+    assert state == states.QRREFRESH_ENTER_CODE
     assert "Mã MMTB" in update.callback_query.edits[0]
 
 
 @pytest.mark.asyncio
 async def test_cancel_button_does_nothing(refresh_calls):
-    update = _CallbackUpdate(initbot.CB_QRREFRESH_CANCEL)
+    update = _CallbackUpdate(constants.CB_QRREFRESH_CANCEL)
 
-    state = await initbot.handle_qrrefresh_scope_callback(update, _Context())
+    state = await qr_flow.handle_qrrefresh_scope_callback(update, _Context())
 
     assert refresh_calls == []
-    assert state == initbot.ConversationHandler.END
+    assert state == ConversationHandler.END
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -174,17 +179,17 @@ async def test_cancel_button_does_nothing(refresh_calls):
 async def test_typed_code_refreshes_that_machine(refresh_calls):
     update = _Update("B22402081")
 
-    state = await initbot.handle_qrrefresh_code_input(update, _Context())
+    state = await qr_flow.handle_qrrefresh_code_input(update, _Context())
 
     assert refresh_calls == ["B22402081"]
-    assert state == initbot.ConversationHandler.END
+    assert state == ConversationHandler.END
 
 
 @pytest.mark.asyncio
 async def test_typed_code_is_trimmed(refresh_calls):
     update = _Update("  B22402081  ")
 
-    await initbot.handle_qrrefresh_code_input(update, _Context())
+    await qr_flow.handle_qrrefresh_code_input(update, _Context())
 
     assert refresh_calls == ["B22402081"]
 
@@ -193,10 +198,10 @@ async def test_typed_code_is_trimmed(refresh_calls):
 async def test_empty_input_asks_again(refresh_calls):
     update = _Update("   ")
 
-    state = await initbot.handle_qrrefresh_code_input(update, _Context())
+    state = await qr_flow.handle_qrrefresh_code_input(update, _Context())
 
     assert refresh_calls == []
-    assert state == initbot.QRREFRESH_ENTER_CODE
+    assert state == states.QRREFRESH_ENTER_CODE
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -205,9 +210,9 @@ async def test_empty_input_asks_again(refresh_calls):
 def test_scope_callbacks_are_distinct():
     """A shared prefix is fine, but the three values must not collide."""
     values = {
-        initbot.CB_QRREFRESH_ALL,
-        initbot.CB_QRREFRESH_ONE,
-        initbot.CB_QRREFRESH_CANCEL,
+        constants.CB_QRREFRESH_ALL,
+        constants.CB_QRREFRESH_ONE,
+        constants.CB_QRREFRESH_CANCEL,
     }
 
     assert len(values) == 3
@@ -217,22 +222,22 @@ def test_scope_callbacks_are_distinct():
 def test_enter_code_state_does_not_collide():
     """A duplicate state number would silently route input to another flow."""
     used = {
-        initbot.SELECT_ENGINE,
-        initbot.CONFIRM_RESULT,
-        initbot.EDIT_FIELD,
-        initbot.CONFIRM_SAVE,
-        initbot.FIND_ASK_EDIT,
-        initbot.MMTB_WARN,
-        initbot.DUP_WARN,
-        initbot.EDIT_PICK,
-        initbot.ENTER_NOTE,
-        initbot.CFG_SELECT_FACTORY,
-        initbot.CFG_SELECT_WORKSHOP,
-        initbot.CFG_SELECT_LETTER,
-        initbot.CFG_SELECT_NUMBER,
+        states.SELECT_ENGINE,
+        states.CONFIRM_RESULT,
+        states.EDIT_FIELD,
+        states.CONFIRM_SAVE,
+        states.FIND_ASK_EDIT,
+        states.MMTB_WARN,
+        states.DUP_WARN,
+        states.EDIT_PICK,
+        states.ENTER_NOTE,
+        states.CFG_SELECT_FACTORY,
+        states.CFG_SELECT_WORKSHOP,
+        states.CFG_SELECT_LETTER,
+        states.CFG_SELECT_NUMBER,
     }
 
-    assert initbot.QRREFRESH_ENTER_CODE not in used
+    assert states.QRREFRESH_ENTER_CODE not in used
 
 
 def test_main_conversation_routes_the_typed_code():
@@ -255,24 +260,24 @@ def test_main_conversation_routes_the_typed_code():
     update = Update(update_id=1, message=message)
 
     key = (1, 1)
-    initbot.conv_handler._conversations[key] = initbot.QRREFRESH_ENTER_CODE
+    bootstrap.conv_handler._conversations[key] = states.QRREFRESH_ENTER_CODE
     try:
-        wanted = initbot.conv_handler.check_update(update)
+        wanted = bootstrap.conv_handler.check_update(update)
     finally:
-        initbot.conv_handler._conversations.pop(key, None)
+        bootstrap.conv_handler._conversations.pop(key, None)
 
     assert wanted is not None, "the typed code falls through to the global fallback"
-    assert wanted[2].callback is initbot.handle_qrrefresh_code_input
+    assert wanted[2].callback is qr_flow.handle_qrrefresh_code_input
 
 
 def test_enter_code_state_is_declared_in_both_conversations():
     """Guards the wiring itself, without needing a live update."""
-    assert initbot.QRREFRESH_ENTER_CODE in initbot.conv_handler.states
+    assert states.QRREFRESH_ENTER_CODE in bootstrap.conv_handler.states
 
     callbacks = [
         handler.callback
-        for handler in initbot.conv_handler.states[initbot.QRREFRESH_ENTER_CODE]
+        for handler in bootstrap.conv_handler.states[states.QRREFRESH_ENTER_CODE]
     ]
-    assert initbot.handle_qrrefresh_code_input in callbacks
+    assert qr_flow.handle_qrrefresh_code_input in callbacks
 
 

@@ -23,7 +23,12 @@ warnings.filterwarnings("ignore")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import initbot  # noqa: E402
+from telegram.ext import ConversationHandler  # noqa: E402
+from bot import bootstrap, constants, runtime as bot_runtime, states  # noqa: E402
+from bot.handlers import edit_flow, field_picker_flow, find_flow, manual_flow, note_flow, qr_flow, save_core  # noqa: E402
+from bot.services import settings_service  # noqa: E402
+from bot.ui import keyboards  # noqa: E402
+from bot.utils import formatting, kv as bot_kv, shims  # noqa: E402
 from app import helpers  # noqa: E402
 
 
@@ -126,8 +131,8 @@ async def test_save_writes_a_coordinate_in_column_a_without_refusing(monkeypatch
         written["note_value"] = note_value
         return True
 
-    monkeypatch.setattr(initbot.sheet_service, "lookup_row_by_mmtb_raise_errors", _lookup)
-    monkeypatch.setattr(initbot.sheet_service, "update_row_in_sheet", _update)
+    monkeypatch.setattr(bot_runtime.sheet_service, "lookup_row_by_mmtb_raise_errors", _lookup)
+    monkeypatch.setattr(bot_runtime.sheet_service, "update_row_in_sheet", _update)
 
     class _Bot:
         def __init__(self):
@@ -143,7 +148,7 @@ async def test_save_writes_a_coordinate_in_column_a_without_refusing(monkeypatch
             return True
 
     class _Q:
-        data = initbot.CB_FIND_SAVE
+        data = constants.CB_FIND_SAVE
         chat_id = 1
 
         class message:
@@ -172,7 +177,7 @@ async def test_save_writes_a_coordinate_in_column_a_without_refusing(monkeypatch
         callback_query = _Q()
 
     ctx = _Ctx()
-    await initbot.handle_find_save_confirmation(_Upd(), ctx)
+    await find_flow.handle_find_save_confirmation(_Upd(), ctx)
 
     assert "row_data" in written, "the save must go through"
     assert written["row_data"][0] == "B11-12"
@@ -186,11 +191,11 @@ async def test_save_writes_a_coordinate_in_column_a_without_refusing(monkeypatch
 def test_get_kv_matches_accented_alias():
     kv = {"Tên thiết bị": "MÁY HÀN CỔNG DH1500"}
 
-    assert initbot._get_kv(kv, "machine_name") == "MÁY HÀN CỔNG DH1500"
+    assert bot_kv._get_kv(kv, "machine_name") == "MÁY HÀN CỔNG DH1500"
 
 
 def test_get_kv_returns_placeholder_when_absent():
-    assert initbot._get_kv({"Mã MMTB": "B1"}, "machine_name") == "—"
+    assert bot_kv._get_kv({"Mã MMTB": "B1"}, "machine_name") == "—"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -210,7 +215,7 @@ def test_scanned_card_shows_all_seven_fields():
         "NGÀY KIỂM TRA": "01/12/2026",
     }
 
-    text = initbot._build_equipment_card_text(kv, 5)
+    text = formatting._build_equipment_card_text(kv, 5)
 
     for expected in [
         "MÁY HÀN CỔNG DH1500",

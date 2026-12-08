@@ -21,7 +21,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import initbot  # noqa: E402
+from telegram.ext import ConversationHandler  # noqa: E402
+from bot import bootstrap, constants, runtime as bot_runtime, states  # noqa: E402
+from bot.handlers import edit_flow, field_picker_flow, find_flow, manual_flow, note_flow, qr_flow, save_core  # noqa: E402
+from bot.services import persistence, settings_service  # noqa: E402
+from bot.ui import keyboards  # noqa: E402
+from bot.utils import formatting, kv, shims  # noqa: E402
+from bot.handlers import save_core  # noqa: E402
 from app.helpers import extract_row_data  # noqa: E402
 
 
@@ -102,8 +108,8 @@ def captured(monkeypatch):
     async def no_qr(*a, **k):
         return None
 
-    monkeypatch.setattr(initbot.sheet_service, "append_results", fake_append)
-    monkeypatch.setattr(initbot, "_send_equipment_qr", no_qr)
+    monkeypatch.setattr(bot_runtime.sheet_service, "append_results", fake_append)
+    monkeypatch.setattr(persistence, "_send_equipment_qr", no_qr)
     return box
 
 
@@ -113,7 +119,7 @@ def captured(monkeypatch):
 @pytest.mark.asyncio
 async def test_slash_n_starts_a_manual_record(captured):
     context = _Context()
-    await initbot.new_manual_cmd(_Update("/n"), context)
+    await manual_flow.new_manual_cmd(_Update("/n"), context)
 
     assert context.user_data["is_manual_add"] is True
     assert context.user_data["field_index"] == 0
@@ -124,11 +130,11 @@ async def test_slash_n_starts_a_manual_record(captured):
 async def test_prompt_advertises_the_no_plate_option(captured):
     """The intro must tell the operator how to save a machine with no plate."""
     update = _Update("/n")
-    await initbot.new_manual_cmd(update, _Context())
+    await manual_flow.new_manual_cmd(update, _Context())
 
     intro = update.message.sent[0]
     assert "không có tem" in intro.lower()
-    assert initbot.NO_CODE_PLACEHOLDER in intro
+    assert constants.NO_CODE_PLACEHOLDER in intro
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -137,14 +143,14 @@ async def test_prompt_advertises_the_no_plate_option(captured):
 @pytest.mark.asyncio
 async def test_fields_are_collected_in_order(captured):
     context = _Context()
-    await initbot.new_manual_cmd(_Update("/n"), context)
+    await manual_flow.new_manual_cmd(_Update("/n"), context)
 
     state = None
     context.user_data["field_index"] = 0
     for value in ["MÁY NÉN KHÍ", "B22409999", "GA-75", "AH2", "C1-2", "Đang hoạt động"]:
-        state = await initbot.handle_field_input(_Update(value), context)
+        state = await edit_flow.handle_field_input(_Update(value), context)
 
-    assert state == initbot.CONFIRM_SAVE
+    assert state == states.CONFIRM_SAVE
     assert context.user_data["kv"]["machine_name"] == "MÁY NÉN KHÍ"
     assert context.user_data["kv"]["Mã MMTB"] == "B22409999"
 
@@ -153,25 +159,25 @@ async def test_fields_are_collected_in_order(captured):
 async def test_blank_code_is_saved_as_the_no_code_placeholder(captured):
     """Slot 1 is Mã MMTB; sending "-" must store the placeholder, not ""."""
     context = _Context()
-    await initbot.new_manual_cmd(_Update("/n"), context)
+    await manual_flow.new_manual_cmd(_Update("/n"), context)
 
     context.user_data["field_index"] = 1
-    state = await initbot.handle_field_input(_Update("-"), context)
+    state = await edit_flow.handle_field_input(_Update("-"), context)
 
     code = context.user_data["kv"].get("Mã MMTB", "")
-    assert code == initbot.NO_CODE_PLACEHOLDER, code
-    assert state == initbot.EDIT_FIELD
+    assert code == constants.NO_CODE_PLACEHOLDER, code
+    assert state == states.EDIT_FIELD
 
 
 @pytest.mark.asyncio
 async def test_invalid_code_is_still_rejected(captured):
     context = _Context()
-    await initbot.new_manual_cmd(_Update("/n"), context)
+    await manual_flow.new_manual_cmd(_Update("/n"), context)
 
     context.user_data["field_index"] = 1
-    state = await initbot.handle_field_input(_Update("XXX"), context)
+    state = await edit_flow.handle_field_input(_Update("XXX"), context)
 
-    assert state == initbot.EDIT_FIELD
+    assert state == states.EDIT_FIELD
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -180,7 +186,7 @@ async def test_invalid_code_is_still_rejected(captured):
 @pytest.mark.asyncio
 async def test_save_writes_all_columns(captured):
     context = _Context()
-    await initbot.new_manual_cmd(_Update("/n"), context)
+    await manual_flow.new_manual_cmd(_Update("/n"), context)
     context.user_data["kv"] = {
         "machine_name": "MÁY NÉN KHÍ",
         "Mã MMTB": "B22409999",
@@ -190,8 +196,8 @@ async def test_save_writes_all_columns(captured):
         "status": "Đang hoạt động",
     }
 
-    await initbot.handle_manual_save_confirmation(
-        _CallbackUpdate(initbot.CB_MANUAL_SAVE), context)
+    await manual_flow.handle_manual_save_confirmation(
+        _CallbackUpdate(constants.CB_MANUAL_SAVE), context)
 
     assert captured["source"] == "TELEGRAM_MANUAL"
     row = extract_row_data(captured["results"][0].key_value)
@@ -205,14 +211,14 @@ async def test_save_writes_all_columns(captured):
 async def test_save_writes_the_placeholder_for_a_blank_machine(captured):
     """Regression: a blank code used to reach the sheet as an empty column B."""
     context = _Context()
-    await initbot.new_manual_cmd(_Update("/n"), context)
+    await manual_flow.new_manual_cmd(_Update("/n"), context)
     context.user_data["kv"] = {"machine_name": "MÁY KHÔNG TEM"}
 
-    await initbot.handle_manual_save_confirmation(
-        _CallbackUpdate(initbot.CB_MANUAL_SAVE), context)
+    await manual_flow.handle_manual_save_confirmation(
+        _CallbackUpdate(constants.CB_MANUAL_SAVE), context)
 
     row = extract_row_data(captured["results"][0].key_value)
-    assert row[1] == initbot.NO_CODE_PLACEHOLDER, row
+    assert row[1] == constants.NO_CODE_PLACEHOLDER, row
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -222,16 +228,16 @@ async def test_save_writes_the_placeholder_for_a_blank_machine(captured):
 async def test_blank_button_writes_the_placeholder_and_saves(captured):
     """The warning screen's "Để trống" must save, not bounce back to editing."""
     context = _Context()
-    await initbot.new_manual_cmd(_Update("/n"), context)
+    await manual_flow.new_manual_cmd(_Update("/n"), context)
     context.user_data["kv"] = {"machine_name": "MÁY KHÔNG TEM", "Mã MMTB": "B2240"}
     context.user_data["mmtb_warn_source"] = "TELEGRAM_MANUAL"
 
-    await initbot.handle_mmtb_warn_callback(
-        _CallbackUpdate(initbot.CB_MMTB_BLANK), context)
+    await edit_flow.handle_mmtb_warn_callback(
+        _CallbackUpdate(constants.CB_MMTB_BLANK), context)
 
     # The save clears user_data, so the outcome is read from what was written.
     row = extract_row_data(captured["results"][0].key_value)
-    assert row[1] == initbot.NO_CODE_PLACEHOLDER, row
+    assert row[1] == constants.NO_CODE_PLACEHOLDER, row
 
 
 @pytest.mark.asyncio
@@ -240,17 +246,17 @@ async def test_blank_button_marks_the_column_as_edited(captured, monkeypatch):
     seen = {}
 
     async def _capture(query, context, source, force_dup=False):
-        seen["edited"] = set(context.user_data.get(initbot.EDITED_KEYS) or set())
+        seen["edited"] = set(context.user_data.get(constants.EDITED_KEYS) or set())
 
-    monkeypatch.setattr(initbot, "_run_duplication_check_and_save", _capture)
+    monkeypatch.setattr(save_core, "_run_duplication_check_and_save", _capture)
 
     context = _Context()
-    await initbot.new_manual_cmd(_Update("/n"), context)
+    await manual_flow.new_manual_cmd(_Update("/n"), context)
     context.user_data["kv"] = {"machine_name": "MÁY KHÔNG TEM", "Mã MMTB": "B2240"}
     context.user_data["mmtb_warn_source"] = "TELEGRAM_MANUAL"
 
-    await initbot.handle_mmtb_warn_callback(
-        _CallbackUpdate(initbot.CB_MMTB_BLANK), context)
+    await edit_flow.handle_mmtb_warn_callback(
+        _CallbackUpdate(constants.CB_MMTB_BLANK), context)
 
     assert "Mã MMTB" in seen["edited"]
 
@@ -259,14 +265,14 @@ def test_placeholder_is_dedup_exempt():
     """Several untagged machines must be able to coexist in the sheet."""
     from bot.services.text_utils import is_dedup_exempt
 
-    assert is_dedup_exempt(initbot.NO_CODE_PLACEHOLDER)
+    assert is_dedup_exempt(constants.NO_CODE_PLACEHOLDER)
 
 
 def test_placeholder_gets_no_qr_deep_link():
     """There is nothing to look up, so column H must stay empty."""
     from app.helpers import build_qr_lookup_url
 
-    assert build_qr_lookup_url(initbot.NO_CODE_PLACEHOLDER) == ""
+    assert build_qr_lookup_url(constants.NO_CODE_PLACEHOLDER) == ""
 
 
 @pytest.mark.asyncio
@@ -281,12 +287,12 @@ async def test_bot_menu_advertises_manual_add(captured):
     class _App:
         bot = _Bot()
 
-    await initbot._register_bot_commands(_App())
+    await bootstrap._register_bot_commands(_App())
 
     names = [c.command for c in registered["commands"]]
     assert "n" in names
     # Every advertised command must have a handler, or tapping it does nothing.
-    names_in_menu = set(initbot.BOT_COMMANDS[i][0] for i in range(len(initbot.BOT_COMMANDS)))
+    names_in_menu = set(constants.BOT_COMMANDS[i][0] for i in range(len(constants.BOT_COMMANDS)))
     assert names_in_menu <= {
         "n", "sua", "list", "x", "qr", "qrrefresh", "top10", "hdsd", "cancel", "help"
     }
@@ -305,7 +311,7 @@ async def test_bot_menu_failure_does_not_break_startup(captured):
     class _App:
         bot = _Bot()
 
-    await initbot._register_bot_commands(_App())      # must not raise
+    await bootstrap._register_bot_commands(_App())      # must not raise
 
 
 @pytest.mark.asyncio
@@ -317,15 +323,15 @@ async def test_placeholder_survives_user_data_clear(captured):
     phrase has no such state to lose.
     """
     context = _Context()
-    await initbot.new_manual_cmd(_Update("/n"), context)
+    await manual_flow.new_manual_cmd(_Update("/n"), context)
     context.user_data["kv"] = {"machine_name": "MÁY KHÔNG TEM"}
 
-    await initbot.handle_manual_save_confirmation(
-        _CallbackUpdate(initbot.CB_MANUAL_SAVE), context)
+    await manual_flow.handle_manual_save_confirmation(
+        _CallbackUpdate(constants.CB_MANUAL_SAVE), context)
 
     assert context.user_data == {} or "kv" not in context.user_data
     row = extract_row_data(captured["results"][0].key_value)
-    assert row[1] == initbot.NO_CODE_PLACEHOLDER
+    assert row[1] == constants.NO_CODE_PLACEHOLDER
 
 
 

@@ -29,6 +29,7 @@ import logging
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from app.helpers import _normalize
+from bot.services.text_utils import truncate_bytes as _truncate_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -45,26 +46,6 @@ MAX_SUGGESTIONS = 10
 
 #: Telegram rejects button labels longer than 64 bytes.
 MAX_BUTTON_LABEL = 64
-
-
-def _truncate_bytes(text: str, limit: int) -> str:
-    """Trim ``text`` to ``limit`` UTF-8 bytes, appending ``…`` when cut.
-
-    Telegram counts button labels in bytes, and Vietnamese characters plus the
-    emoji prefix are 2-4 bytes each, so a 30-character name can exceed the cap
-    while looking short.
-    """
-    if len(text.encode("utf-8")) <= limit:
-        return text
-
-    suffix = "…"
-    budget = limit - len(suffix.encode("utf-8"))
-    out = ""
-    for ch in text:
-        if len(out.encode("utf-8")) + len(ch.encode("utf-8")) > budget:
-            break
-        out += ch
-    return out + suffix
 
 
 def collect_name_suggestions(

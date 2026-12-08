@@ -97,3 +97,20 @@ def normalize_position(value: Optional[str]) -> str:
 def is_dedup_exempt(code: Optional[str]) -> bool:
     """True for codes that may legitimately appear more than once."""
     return (code or "").strip().lower() in DEDUP_EXEMPT
+
+
+def truncate_bytes(text: str, limit: int) -> str:
+    """Trim ``text`` to at most ``limit`` UTF-8 bytes, appending ``…`` when cut."""
+    if len(text.encode("utf-8")) <= limit:
+        return text
+
+    suffix = "…"
+    budget = limit - len(suffix.encode("utf-8"))
+    if budget <= 0:
+        return ""
+    out = ""
+    for ch in text:
+        if len(out.encode("utf-8")) + len(ch.encode("utf-8")) > budget:
+            break
+        out += ch
+    return out + suffix

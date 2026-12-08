@@ -5535,8 +5535,10 @@ async def _register_bot_commands(application) -> None:
 async def _post_shutdown(application) -> None:
     await _stop_keepalive_server(application)
 
+from bot.bootstrap import run_bot
 
 if __name__ == "__main__":
+    run_bot()
     if not BOT_TOKEN:
         raise SystemExit(
             "TELEGRAM_BOT_TOKEN is not set. Add it to .env (local) or to the "

@@ -17,7 +17,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import initbot  # noqa: E402
+from telegram.ext import ConversationHandler  # noqa: E402
+from bot import bootstrap, constants, runtime as bot_runtime, states  # noqa: E402
+from bot.handlers import edit_flow, field_picker_flow, find_flow, manual_flow, note_flow, qr_flow, save_core  # noqa: E402
+from bot.services import settings_service  # noqa: E402
+from bot.ui import keyboards  # noqa: E402
+from bot.utils import formatting, kv, shims  # noqa: E402
 from bot.ui import field_picker as _picker  # noqa: E402
 
 
@@ -76,11 +81,11 @@ def _buttons(markup):
 
 def _open_field(key):
     """Tap the menu button for ``key`` and return (context, query)."""
-    idx = _picker.field_slot(initbot.PICKER_FIELDS, key)
+    idx = _picker.field_slot(constants.PICKER_FIELDS, key)
     assert idx >= 0, f"{key} is not in the picker"
     context = _Context({"kv": {}})
-    query = _Query(f"{initbot.CB_PICK_PREFIX}{idx}")
-    asyncio.run(initbot.handle_pick_callback(_Update(query), context))
+    query = _Query(f"{constants.CB_PICK_PREFIX}{idx}")
+    asyncio.run(edit_flow.handle_pick_callback(_Update(query), context))
     return context, query
 
 
@@ -105,19 +110,19 @@ def test_the_back_button_returns_to_the_list_not_the_summary():
         for label, data in _buttons(query.markups[-1])
         if "Quay lại danh sách" in label
     ]
-    assert back == [initbot.CB_PICK_MENU]
-    assert back != [initbot.CB_PICK_DONE]
+    assert back == [constants.CB_PICK_MENU]
+    assert back != [constants.CB_PICK_DONE]
 
 
 def test_the_note_prompt_back_button_also_returns_to_the_list():
-    _context, query = _open_field(initbot.NOTE_KEY)
+    _context, query = _open_field(constants.NOTE_KEY)
 
     back = [
         data
         for label, data in _buttons(query.markups[-1])
         if "Quay lại danh sách" in label
     ]
-    assert back == [initbot.CB_PICK_MENU]
+    assert back == [constants.CB_PICK_MENU]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -126,19 +131,19 @@ def test_the_note_prompt_back_button_also_returns_to_the_list():
 def test_back_clears_the_pending_field():
     """Otherwise the next typed value lands in the field just abandoned."""
     context = _Context({"kv": {}, "picker_index": 3, "field_index": 3})
-    query = _Query(initbot.CB_PICK_MENU)
+    query = _Query(constants.CB_PICK_MENU)
 
-    state = asyncio.run(initbot.handle_pick_callback(_Update(query), context))
+    state = asyncio.run(edit_flow.handle_pick_callback(_Update(query), context))
 
     assert "picker_index" not in context.user_data
-    assert state == initbot.EDIT_PICK
+    assert state == states.EDIT_PICK
 
 
 def test_back_shows_the_field_list():
     context = _Context({"kv": {}, "picker_index": 2})
-    query = _Query(initbot.CB_PICK_MENU)
+    query = _Query(constants.CB_PICK_MENU)
 
-    asyncio.run(initbot.handle_pick_callback(_Update(query), context))
+    asyncio.run(edit_flow.handle_pick_callback(_Update(query), context))
 
     assert any("Chọn thông tin cần sửa" in text for text in query.edits), query.edits
     labels = [label for label, _ in _buttons(query.markups[-1])]
@@ -148,9 +153,9 @@ def test_back_shows_the_field_list():
 def test_back_does_not_save():
     """The summary is the save screen; going back must not reach it."""
     context = _Context({"kv": {}, "picker_index": 2})
-    query = _Query(initbot.CB_PICK_MENU)
+    query = _Query(constants.CB_PICK_MENU)
 
-    asyncio.run(initbot.handle_pick_callback(_Update(query), context))
+    asyncio.run(edit_flow.handle_pick_callback(_Update(query), context))
 
     assert not any("Xác nhận" in text for text in query.edits), query.edits
 
@@ -159,9 +164,9 @@ def test_back_keeps_the_values_already_entered():
     """Going back is not a reset — earlier edits must survive."""
     kv = {"machine_name": "Máy hàn Mig", "model": "HKMG500"}
     context = _Context({"kv": kv, "picker_index": 2})
-    query = _Query(initbot.CB_PICK_MENU)
+    query = _Query(constants.CB_PICK_MENU)
 
-    asyncio.run(initbot.handle_pick_callback(_Update(query), context))
+    asyncio.run(edit_flow.handle_pick_callback(_Update(query), context))
 
     assert context.user_data["kv"] == kv
 
@@ -170,14 +175,14 @@ def test_back_is_reachable_from_the_edit_field_state():
     """The prompt is shown from EDIT_FIELD, so the button must be routed there."""
     callbacks = [
         handler.callback
-        for handler in initbot.conv_handler.states[initbot.EDIT_FIELD]
+        for handler in bootstrap.conv_handler.states[states.EDIT_FIELD]
     ]
-    assert initbot.handle_pick_callback in callbacks
+    assert edit_flow.handle_pick_callback in callbacks
 
 
 def test_back_is_reachable_from_the_edit_pick_state():
     callbacks = [
         handler.callback
-        for handler in initbot.conv_handler.states[initbot.EDIT_PICK]
+        for handler in bootstrap.conv_handler.states[states.EDIT_PICK]
     ]
-    assert initbot.handle_pick_callback in callbacks
+    assert edit_flow.handle_pick_callback in callbacks

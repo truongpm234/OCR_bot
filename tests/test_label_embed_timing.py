@@ -26,7 +26,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import initbot  # noqa: E402
+from bot import constants as bot_constants  # noqa: E402
+from bot import runtime as bot_runtime  # noqa: E402
+from bot.services import persistence  # noqa: E402
 from bot.services import sheet_image_service  # noqa: E402
 
 
@@ -62,7 +64,7 @@ def _stub_label(monkeypatch, events):
             return b"\x89PNG"
 
     monkeypatch.setattr(
-        initbot.label_service,
+        persistence.label_service,
         "format_equipment_label",
         lambda kv, username: (_Buffer(), "caption"),
     )
@@ -70,7 +72,7 @@ def _stub_label(monkeypatch, events):
     async def _embed(kv, png, row_number=None):
         events.append(("embed", row_number))
 
-    monkeypatch.setattr(initbot, "_embed_label_in_sheet", _embed)
+    monkeypatch.setattr(persistence, "_embed_label_in_sheet", _embed)
 
 
 def test_the_image_is_embedded_before_the_telegram_upload(monkeypatch):
@@ -80,7 +82,7 @@ def test_the_image_is_embedded_before_the_telegram_upload(monkeypatch):
     context = _Context(events)
 
     asyncio.run(
-        initbot._send_equipment_qr(context, 42, {"Mã MMTB": "B1"}, "bot", row_number=7)
+        persistence._send_equipment_qr(context, 42, {"Mã MMTB": "B1"}, "bot", row_number=7)
     )
 
     assert events[0] == ("embed", 7), f"embed must come first, got {events}"
@@ -94,7 +96,7 @@ def test_the_embed_uses_the_row_it_was_given(monkeypatch):
     context = _Context(events)
 
     asyncio.run(
-        initbot._send_equipment_qr(context, 42, {"Mã MMTB": "B1"}, "bot", row_number=99)
+        persistence._send_equipment_qr(context, 42, {"Mã MMTB": "B1"}, "bot", row_number=99)
     )
 
     assert ("embed", 99) in events
@@ -107,10 +109,10 @@ def test_persist_and_report_captures_the_row_before_returning(monkeypatch):
     async def _append(results, source, force=False):
         return ["B1"]
 
-    monkeypatch.setattr(initbot.sheet_service, "append_results", _append)
-    monkeypatch.setattr(initbot, "_last_saved_row", lambda inserted, kv: 12)
+    monkeypatch.setattr(bot_runtime.sheet_service, "append_results", _append)
+    monkeypatch.setattr(persistence, "_last_saved_row", lambda inserted, kv: 12)
 
-    asyncio.run(initbot._persist_and_report(context, 42, [object()], "TEST"))
+    asyncio.run(persistence._persist_and_report(context, 42, [object()], "TEST"))
 
     assert context.user_data["saved_rows"] == 12
 
@@ -122,10 +124,10 @@ def test_persist_and_report_stores_none_when_the_row_is_unknown(monkeypatch):
     async def _append(results, source, force=False):
         return ["B1"]
 
-    monkeypatch.setattr(initbot.sheet_service, "append_results", _append)
-    monkeypatch.setattr(initbot, "_last_saved_row", lambda inserted, kv: None)
+    monkeypatch.setattr(bot_runtime.sheet_service, "append_results", _append)
+    monkeypatch.setattr(persistence, "_last_saved_row", lambda inserted, kv: None)
 
-    asyncio.run(initbot._persist_and_report(context, 42, [object()], "TEST"))
+    asyncio.run(persistence._persist_and_report(context, 42, [object()], "TEST"))
 
     assert context.user_data["saved_rows"] is None
 
@@ -142,12 +144,12 @@ def test_an_untagged_machine_is_never_looked_up_by_code(monkeypatch):
         called["lookup"] += 1
         return {"row_index": 3}
 
-    monkeypatch.setattr(initbot.sheet_service, "lookup_row_by_mmtb", _lookup)
+    monkeypatch.setattr(bot_runtime.sheet_service, "lookup_row_by_mmtb", _lookup)
     monkeypatch.setattr(sheet_image_service, "EMBED_ENABLED", True)
 
     asyncio.run(
-        initbot._embed_label_in_sheet(
-            {"Mã MMTB": initbot.NO_CODE_PLACEHOLDER}, b"\x89PNG", None
+        persistence._embed_label_in_sheet(
+            {"Mã MMTB": bot_constants.NO_CODE_PLACEHOLDER}, b"\x89PNG", None
         )
     )
 
@@ -166,12 +168,12 @@ def test_a_real_code_still_falls_back_to_a_lookup(monkeypatch):
         called["embed"] += 1
         return "ok"
 
-    monkeypatch.setattr(initbot.sheet_service, "lookup_row_by_mmtb", _lookup)
+    monkeypatch.setattr(bot_runtime.sheet_service, "lookup_row_by_mmtb", _lookup)
     monkeypatch.setattr(sheet_image_service, "EMBED_ENABLED", True)
     monkeypatch.setattr(sheet_image_service, "embed_label_image", _embed)
 
     asyncio.run(
-        initbot._embed_label_in_sheet({"Mã MMTB": "B22402382"}, b"\x89PNG", None)
+        persistence._embed_label_in_sheet({"Mã MMTB": "B22402382"}, b"\x89PNG", None)
     )
 
     assert called["lookup"] == 1

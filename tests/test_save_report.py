@@ -23,7 +23,8 @@ warnings.filterwarnings("ignore")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import initbot  # noqa: E402
+from bot import runtime as bot_runtime  # noqa: E402
+from bot.services import persistence  # noqa: E402
 from app import helpers  # noqa: E402
 
 
@@ -78,7 +79,7 @@ def fake_sheet(monkeypatch):
             raise outcome
         return outcome
 
-    monkeypatch.setattr(initbot.sheet_service, "append_results", _append)
+    monkeypatch.setattr(bot_runtime.sheet_service, "append_results", _append)
     return calls
 
 
@@ -94,7 +95,7 @@ def _result():
 async def test_write_failure_reports_error_and_returns_empty(ctx, fake_sheet):
     fake_sheet.append(helpers.SheetsWriteError("quota exceeded"))
 
-    inserted = await initbot._persist_and_report(ctx, 1, [_result()], "TEST")
+    inserted = await persistence._persist_and_report(ctx, 1, [_result()], "TEST")
 
     assert inserted == []
     assert len(ctx.bot.messages) == 1
@@ -105,7 +106,7 @@ async def test_write_failure_reports_error_and_returns_empty(ctx, fake_sheet):
 async def test_unavailable_sheet_reports_error(ctx, fake_sheet):
     fake_sheet.append(helpers.SheetsUnavailableError("no credentials"))
 
-    inserted = await initbot._persist_and_report(ctx, 1, [_result()], "TEST")
+    inserted = await persistence._persist_and_report(ctx, 1, [_result()], "TEST")
 
     assert inserted == []
     assert "thất bại" in ctx.bot.messages[0]["text"]
@@ -114,7 +115,7 @@ async def test_unavailable_sheet_reports_error(ctx, fake_sheet):
 async def test_unexpected_exception_reports_error(ctx, fake_sheet):
     fake_sheet.append(RuntimeError("boom"))
 
-    inserted = await initbot._persist_and_report(ctx, 1, [_result()], "TEST")
+    inserted = await persistence._persist_and_report(ctx, 1, [_result()], "TEST")
 
     assert inserted == []
     assert "thất bại" in ctx.bot.messages[0]["text"]
@@ -123,7 +124,7 @@ async def test_unexpected_exception_reports_error(ctx, fake_sheet):
 async def test_duplicate_only_reports_warning_not_success(ctx, fake_sheet):
     fake_sheet.append([])          # [] == nothing written
 
-    inserted = await initbot._persist_and_report(ctx, 1, [_result()], "TEST")
+    inserted = await persistence._persist_and_report(ctx, 1, [_result()], "TEST")
 
     assert inserted == []
     text = ctx.bot.messages[0]["text"]
@@ -135,7 +136,7 @@ async def test_success_is_silent_and_returns_codes(ctx, fake_sheet):
     """On success the helper must NOT send anything: the caller owns the ✅."""
     fake_sheet.append(["B22402081"])
 
-    inserted = await initbot._persist_and_report(ctx, 1, [_result()], "TEST")
+    inserted = await persistence._persist_and_report(ctx, 1, [_result()], "TEST")
 
     assert inserted == ["B22402081"]
     assert ctx.bot.messages == []      # exactly one message, sent by the caller
@@ -148,9 +149,9 @@ async def test_force_flag_is_forwarded(ctx, fake_sheet, monkeypatch):
         seen["force"] = force
         return ["B22402081"]
 
-    monkeypatch.setattr(initbot.sheet_service, "append_results", _append)
+    monkeypatch.setattr(bot_runtime.sheet_service, "append_results", _append)
 
-    await initbot._persist_and_report(ctx, 1, [_result()], "TEST", force=True)
+    await persistence._persist_and_report(ctx, 1, [_result()], "TEST", force=True)
 
     assert seen["force"] is True
 
@@ -162,7 +163,7 @@ async def test_force_flag_is_forwarded(ctx, fake_sheet, monkeypatch):
 
 async def test_send_equipment_qr_sends_the_printable_label(ctx):
     """The save flow must deliver the printable label, not a bare QR."""
-    ok = await initbot._send_equipment_qr(ctx, 1, KV)
+    ok = await persistence._send_equipment_qr(ctx, 1, KV)
 
     assert ok is True
     assert len(ctx.bot.documents) == 1
@@ -176,7 +177,7 @@ async def test_send_equipment_qr_falls_back_to_photo_when_label_disabled(
     """LABEL_ENABLED=false keeps the old QR-only behaviour."""
     monkeypatch.setenv("LABEL_ENABLED", "false")
 
-    ok = await initbot._send_equipment_qr(ctx, 1, KV)
+    ok = await persistence._send_equipment_qr(ctx, 1, KV)
 
     assert ok is True
     assert len(ctx.bot.documents) == 0
@@ -191,23 +192,23 @@ async def test_send_equipment_qr_survives_send_photo_failure(ctx, monkeypatch):
 
     ctx.bot.send_photo = _boom
 
-    assert await initbot._send_equipment_qr(ctx, 1, KV) is False
+    assert await persistence._send_equipment_qr(ctx, 1, KV) is False
 
 
 async def test_send_equipment_qr_disabled_returns_false(ctx, monkeypatch):
     monkeypatch.setenv("QR_ENABLED", "false")
 
-    assert await initbot._send_equipment_qr(ctx, 1, KV) is False
+    assert await persistence._send_equipment_qr(ctx, 1, KV) is False
     assert ctx.bot.photos == []
 
 
 async def test_send_batch_qr_empty_returns_false(ctx):
-    assert await initbot._send_batch_qr(ctx, 1, []) is False
+    assert await persistence._send_batch_qr(ctx, 1, []) is False
     assert ctx.bot.photos == []
 
 
 async def test_send_batch_qr_sends_one_photo(ctx):
-    ok = await initbot._send_batch_qr(ctx, 1, [KV, {"Mã MMTB": "B2"}])
+    ok = await persistence._send_batch_qr(ctx, 1, [KV, {"Mã MMTB": "B2"}])
 
     assert ok is True
     assert len(ctx.bot.photos) == 1
