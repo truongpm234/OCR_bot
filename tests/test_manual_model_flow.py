@@ -324,3 +324,64 @@ async def test_cancel_and_restart_clean_up_manual_model_state(monkeypatch):
 def test_conv_handler_registers_manual_model_states():
     assert states.MANUAL_ENTER_MODEL in bootstrap.conv_handler.states
     assert states.MANUAL_ENTER_NAME in bootstrap.conv_handler.states
+
+
+@pytest.mark.asyncio
+async def test_skip_button_is_offered_on_the_first_model_prompt():
+    """A machine with no readable plate must not be trapped on the model step.
+
+    The old /n went straight to the field loop, so the model step has to offer
+    a way past itself from the very first prompt — not only after a failed
+    lookup.
+    """
+    ctx = _Context()
+    await manual_flow.new_manual_cmd(_Update("/n"), ctx)
+
+    callbacks = _button_callbacks(ctx.bot.messages[-1]["reply_markup"])
+    assert any(cb == f"{msvc.CB_MODEL_PREFIX}s:0" for _label, cb in callbacks)
+
+
+@pytest.mark.asyncio
+async def test_skip_button_enters_the_field_loop_without_a_model(monkeypatch):
+    """Pressing "Bỏ qua" must reach the field loop, not silently do nothing.
+
+    This is the regression the button shipped with: `parse_model_callback`
+    returned "skip" but the handler had no branch for it, so the tap fell
+    through to a bare `query.answer()` and the operator stayed stuck.
+    """
+    ctx = _Context()
+    await manual_flow.new_manual_cmd(_Update("/n"), ctx)
+
+    # seq 0 is what the first prompt sends, and `manual_model_seq` is unset at
+    # that point — the skip branch must run before the staleness check.
+    state = await manual_flow.handle_manual_model_callback(
+        _CallbackUpdate(f"{msvc.CB_MODEL_PREFIX}s:0"), ctx
+    )
+
+    assert state == states.EDIT_FIELD
+    assert ctx.user_data.get("manual_model_resolved") is False
+    assert ctx.user_data.get("field_index") == 0
+    # No model was invented: both fields stay empty for the operator to type.
+    assert "Model" not in ctx.user_data["kv"]
+    assert "machine_name" not in ctx.user_data["kv"]
+    # The field loop really started (it asks for the first field).
+    assert any("Tên thiết bị" in m["text"] for m in ctx.bot.messages)
+
+
+@pytest.mark.asyncio
+async def test_skip_after_a_failed_lookup_also_works(monkeypatch):
+    """The skip button on the suggestion keyboard must work too."""
+    monkeypatch.setattr(msvc, "load_cached", lambda force=False: [])
+
+    ctx = _Context()
+    await manual_flow.new_manual_cmd(_Update("/n"), ctx)
+    await manual_flow.handle_manual_model_input(_Update("ABC500"), ctx)
+
+    seq = ctx.user_data["manual_model_seq"]
+    state = await manual_flow.handle_manual_model_callback(
+        _CallbackUpdate(f"{msvc.CB_MODEL_PREFIX}s:{seq}"), ctx
+    )
+
+    assert state == states.EDIT_FIELD
+    assert "Model" not in ctx.user_data["kv"]
+    assert "manual_pending_model" not in ctx.user_data

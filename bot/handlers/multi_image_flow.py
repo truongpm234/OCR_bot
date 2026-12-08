@@ -28,6 +28,7 @@ from bot.constants import (
     CB_MULTI_GEMINI_5,
     CB_MULTI_PADDLE,
     CB_MULTI_SAVE,
+    DEFAULT_STATUS,
 )
 from bot.runtime import duplicate_service, sheet_service
 from bot.services import persistence
@@ -266,8 +267,12 @@ async def handle_multi_engine_choice(update: Update, context: ContextTypes.DEFAU
 
         # Apply workshop/location from session
         kv = _apply_context_overrides(kv, context, user_id)
-        # Hardcode status for multi-image flow
-        kv["status"] = "Đang hoạt động"
+        # Keep the status the label actually showed (the OCR layer already
+        # normalised "hdbt" -> "Đang hoạt động"). Only fall back to the default
+        # when the label carried no status at all — overwriting a real reading
+        # with a hardcoded value would lose information the operator needs.
+        if not (kv.get("status") or "").strip():
+            kv["status"] = DEFAULT_STATUS
 
         mmtb = _get_kv(kv, "Mã MMTB").strip()
         is_valid = (

@@ -93,8 +93,19 @@ def _apply_resolved_model(
 
 async def _ask_manual_model(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> int:
     """Prompt the operator to enter the machine's MODEL at the start of /n."""
+    # "Bỏ qua" is offered from the very first prompt, not only after a failed
+    # lookup: a machine whose plate is missing or unreadable has no model to
+    # type, and without this button the operator would be stuck on this step
+    # with nothing but "Huỷ" — the old /n went straight to the field loop, so
+    # removing that escape hatch would be a regression.
     keyboard = [
-        [InlineKeyboardButton("✖️ Huỷ", callback_data=f"{_model_lookup.CB_MODEL_PREFIX}c")]
+        [
+            InlineKeyboardButton(
+                "⏭️ Bỏ qua (không có model)",
+                callback_data=f"{_model_lookup.CB_MODEL_PREFIX}s:0",
+            )
+        ],
+        [InlineKeyboardButton("✖️ Huỷ", callback_data=f"{_model_lookup.CB_MODEL_PREFIX}c")],
     ]
     await context.bot.send_message(
         chat_id=chat_id,
@@ -188,6 +199,25 @@ async def handle_manual_model_callback(
             "🚫 Đã huỷ thao tác. Gửi ảnh mới hoặc dùng /n để bắt đầu lại."
         )
         return ConversationHandler.END
+
+    # "Bỏ qua (không có model)" — the operator has no model to give (missing or
+    # unreadable plate). Handled *before* the staleness check on purpose: the
+    # button on the very first prompt carries seq 0 while `manual_model_seq` is
+    # still unset, so the generic check would reject it as stale and the button
+    # would silently do nothing. Skipping leaves Model and machine_name empty
+    # and drops the operator into the normal field loop, where both can be
+    # typed by hand — exactly what /n did before the model step existed.
+    if action == "skip":
+        await query.answer()
+        _clear_manual_model_state(context)
+        context.user_data["manual_model_resolved"] = False
+        context.user_data["field_index"] = 0
+        await query.edit_message_text(
+            "⏭️ <b>Bỏ qua bước Model.</b>\n\n"
+            "Bot sẽ hỏi lần lượt từng trường — nhập tay như bình thường.",
+            parse_mode="HTML",
+        )
+        return await field_picker_flow._ask_next_field(context, query.message.chat_id)
 
     current_seq = context.user_data.get("manual_model_seq")
     expected_msg_id = context.user_data.get("manual_model_msg_id")

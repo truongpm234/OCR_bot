@@ -5539,6 +5539,16 @@ from bot.bootstrap import run_bot
 
 if __name__ == "__main__":
     run_bot()
+    # `run_bot()` owns the whole lifecycle: it validates the token, builds the
+    # application from `bot.bootstrap` and blocks in `run_polling()`. Everything
+    # below this line is the pre-refactor implementation, kept only because
+    # `tests/test_batch_flow.py` still imports this module for the batch
+    # handlers that were never ported to `bot/`. Without this exit, a graceful
+    # shutdown of `run_polling()` would fall through and start a *second*
+    # application with the old handler set — two pollers on one token, which
+    # Telegram answers with 409 Conflict and duplicated replies.
+    raise SystemExit(0)
+
     if not BOT_TOKEN:
         raise SystemExit(
             "TELEGRAM_BOT_TOKEN is not set. Add it to .env (local) or to the "
