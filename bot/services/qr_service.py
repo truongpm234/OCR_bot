@@ -289,6 +289,13 @@ def build_qr_payload(
         value = _get_field(kv, key)
         if key == "Vị trí":
             value = normalize_position(value)
+        # An untagged machine is stored as the sentinel ``CHƯA CÓ MÃ`` so an
+        # empty column B can be told apart from a half-finished row. That
+        # sentinel is bookkeeping, not data: printing it inside the QR would
+        # make the code claim a code that does not exist, and the operator
+        # fills the real one in by hand later. The field is left blank instead.
+        if key == "Mã MMTB" and is_dedup_exempt(value):
+            value = ""
         parts.append(_sanitize(value))
 
     # Fall back to "today" only when the record carries no inspection date, so
