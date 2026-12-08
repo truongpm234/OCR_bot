@@ -56,6 +56,13 @@ from bot.services.text_utils import (
     normalize as _normalize,
     normalize_position,
 )
+# Label-specific clean-up: workshop codes, column coordinates, status codes.
+# Kept separate from text_utils because these rules are about the *label*
+# conventions, not about comparing text.
+from app.utils.label_normalizer import (
+    normalize_status,
+    normalize_workshop,
+)
 
 
 
@@ -173,8 +180,26 @@ class EquipmentOCRResult(BaseModel):
     machine_name: str = Field(description="Full machine/equipment name as it appears on the label")
     ma_mmtb: str = Field(description="Equipment ID code labelled 'Mã MMTB'")
     model: str = Field(description="Model number labelled 'Model'")
-    xuong: str = Field(description="Workshop / xưởng value")
-    vi_tri: str = Field(description="Location value labelled 'Vị trí'")
+    xuong: str = Field(
+        description=(
+            "Workshop code, upper case with no space: 'AH3', 'LA2'. "
+            "Handwritten updates override the printed plate."
+        )
+    )
+    vi_tri: str = Field(
+        description=(
+            "Plant column coordinate, upper case: 'A1', 'E18-19', 'C12'. "
+            "Handwritten updates override the printed plate."
+        )
+    )
+    status: str = Field(
+        default="",
+        description=(
+            "Operating status. Copy the abbreviation written on the label "
+            "('HDBT', 'KHĐ', 'KXĐ', 'Dừng chờ KH') or the full Vietnamese text. "
+            "Empty when the label shows no status."
+        )
+    )
 
 
 # ── PaddleOCR Helper Functions ──────────────────────────────────────────────
@@ -566,6 +591,58 @@ def is_rate_limit_error(exception: Exception) -> bool:
     return False
 
 
+#: Instructions sent with every Gemini OCR request.
+#:
+#: Kept as a module constant so the rules can be asserted in a test: a prompt is
+#: the only place these conventions are written down, and an accidental edit
+#: would silently bring back the "reads the old printed plate" bug.
+#:
+#: The rules exist because a real label carries **two conflicting sources**: the
+#: original printed plate and a handwritten white text box stuck over it during
+#: a stock-take. Without an explicit priority rule the model reads the plate and
+#: returns the workshop/position the machine no longer has.
+OCR_PROMPT = """\
+Perform OCR on this equipment label image and return the structured fields.
+
+SOURCE PRIORITY — this is the most important rule:
+The label may carry more than one layer of information:
+  1. the original printed plate (old data),
+  2. a white text box, sticker, or handwritten note stuck over it (new data),
+  3. handwritten corrections written directly on the plate.
+Layers 2 and 3 are ALWAYS newer than layer 1. When they disagree, the
+handwritten / stuck-on value WINS for every field it mentions. Read the printed
+plate only for fields the newer layer does not cover.
+Example: the plate prints "Xưởng: AH3" and "Vị trí: RHT1 D10", while a white
+text box says "ah3 , e18-19 hdbt" — the answer is Xưởng=AH3, Vị trí=E18-19,
+status=HDBT. The printed "RHT1 D10" is stale and must NOT be returned.
+
+FIELD FORMATS:
+- xuong (workshop): two-letter plant prefix + workshop number, upper case, no
+  space. AH=An Hạ, LA=Long An, MT=Miền Trung, NS=Nghi Sơn, VT=Vũng Tàu.
+  "ah3" -> "AH3", "Xưởng AH 3" -> "AH3". If the label shows a workshop name
+  instead of a code (e.g. "Tổ Bảo trì Miền Trung"), copy it as written.
+- vi_tri (position): column letter A-F followed by the column number, upper
+  case. A machine may span two columns, written with a dash: "E18-19".
+  "e18-19" -> "E18-19", "b3" -> "B3", "a 23" -> "A23".
+- status: copy the abbreviation exactly as written, or the full Vietnamese text
+  if that is what the label shows. Known abbreviations:
+  HDBT = hoạt động bình thường, KHĐ = không hoạt động,
+  KXĐ = không xác định, Dừng chờ KH = dừng chờ kế hoạch.
+  If the label shows a status that is not in this list, copy it verbatim —
+  do not force it into one of the above.
+- ma_mmtb and model: copy exactly as printed. Do not reformat, do not add or
+  remove characters.
+- machine_name: the full machine name as written on the label.
+
+NEVER INVENT A VALUE. If a field is not visible anywhere on the image, return
+an empty string for it. A guessed value is worse than a blank one, because the
+operator cannot tell it apart from a real reading.
+
+For 'markdown', reproduce all visible text preserving line breaks, including
+the handwritten text box.
+"""
+
+
 def _generate_ocr_once(selected_client: genai.Client, selected_model: str, image: Image.Image) -> genai.types.GenerateContentResponse:
     """Single structured-OCR call against one already-selected client/model.
 
@@ -576,13 +653,7 @@ def _generate_ocr_once(selected_client: genai.Client, selected_model: str, image
     logger.info(f"Executing Gemini {selected_model} structured OCR request...")
     return selected_client.models.generate_content(
         model=selected_model,
-        contents=[
-            image,
-            "Perform OCR on this equipment label image. "
-            "Extract the following fields: markdown, machine_name, ma_mmtb, model, xuong, vi_tri. "
-            "For 'markdown', reproduce all visible text preserving line breaks. "
-            "Extract all other fields exactly as they appear on the label."
-        ],
+        contents=[image, OCR_PROMPT],
         config={
             "response_mime_type": "application/json",
             "response_schema": EquipmentOCRResult,
@@ -1117,14 +1188,18 @@ def extract_row_data_for_update(kv: Dict[str, str]) -> List[str]:
 
     ma_mmtb = get_standardized_value(kv, "Mã MMTB")
     model = get_standardized_value(kv, "Model")
-    xuong = get_standardized_value(kv, "Xưởng")
+    # The OCR engine may return "ah3" / "e18-19" / "hdbt" verbatim. Normalise
+    # here so every caller (single photo, album, /sua, draft tab) stores the
+    # same canonical form, and so the sheet and the printed QR never disagree.
+    xuong = normalize_workshop(get_standardized_value(kv, "Xưởng"))
     # Normalise the column coordinate (the sheet mixes "A23" and "b3") so what
     # we store and what we encode into the QR always agree.
     vi_tri = normalize_position(get_standardized_value(kv, "Vị trí"))
 
     # Status is stored under the plain "status" key by the bot, but OCR may
-    # return a Vietnamese label instead, so resolve it with the same pipeline.
-    status_val = get_standardized_value(kv, "status")
+    # return a Vietnamese label or an abbreviation instead, so resolve it with
+    # the same pipeline. An unknown status is kept as written, never defaulted.
+    status_val = normalize_status(get_standardized_value(kv, "status"))
 
     # A coordinate in column A is logged but NOT reordered: the operator
     # asked for the OCR values to be stored as read. Silently swapping A and E

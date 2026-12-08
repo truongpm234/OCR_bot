@@ -20,6 +20,7 @@ from app.helpers import (
     check_gemini_connectivity,
     logger,
 )
+from app.utils.label_normalizer import normalize_position, normalize_status, normalize_workshop
 
 router = APIRouter()
 
@@ -210,13 +211,24 @@ async def process_single_gemini(file: UploadFile, model_index: int = 1) -> OCRRe
 
     # Construct key-value dict matching response schema requirements
     # Correcting typo "Xương" to "Xưởng" for consistency
+    #
+    # The values are normalised here, at the boundary, so every consumer (the
+    # bot's card, the sheet writer, the label renderer) receives the canonical
+    # form. The model is asked to follow the conventions, but a prompt is a
+    # request — this is the guarantee.
     kv = {
         "machine_name": parsed.machine_name,
         "Mã MMTB": parsed.ma_mmtb,
         "Model": parsed.model,
-        "Xưởng": parsed.xuong,
-        "Vị trí": parsed.vi_tri,
+        "Xưởng": normalize_workshop(parsed.xuong),
+        "Vị trí": normalize_position(parsed.vi_tri),
     }
+
+    # Only include a status the label actually showed. An empty string would
+    # otherwise overwrite the bot's default with a blank cell.
+    status_value = normalize_status(getattr(parsed, "status", "") or "")
+    if status_value:
+        kv["status"] = status_value
 
     return OCRResult(
         markdown=parsed.markdown,

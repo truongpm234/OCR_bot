@@ -53,6 +53,7 @@ This project delivers a dual-service architecture:
 - **Equipment Code Validation**: Validates all asset IDs against the factory code standard (`^B\d{8}$` — capital letter `B` followed by exactly 8 digits). Warnings let users correct mistakes or intentionally force-save non-standard tags.
 - **Sheet Duplicate Prevention**: Queries Google Sheets before persisting any record to prevent duplicate entries, warning the operator if a record with the same `Mã MMTB` already exists.
 - **Machine-Name Templates (`/n`, `/top10`)**: When the manual-add flow asks for **Tên thiết bị**, it offers the machine templates declared in the **`Danh sách các mẫu máy`** tab as one-tap buttons. Two machines of the same model are usually entered back to back and the second one has often lost its plate — retyping a long Vietnamese name on a phone is slow and a typo splits one machine type into two rows. Picking a template fills the **name** (always) and the **Model** (only when that field is still empty); **Mã MMTB, Xưởng and Vị trí are never filled**, because they differ per physical machine. The tab is read **once and cached in RAM**, so showing the list costs no network call — `/top10` prints the cached list and `/top10 reload` re-reads the tab after an edit, with no bot restart. When the tab does not exist yet the bot falls back to ranking the names already in the equipment sheet, so nothing breaks. Run `scratch/setup_template_tab.py` to create the tab with its header and a few starter rows.
+- **Label conventions enforced in code, not just asked for in the prompt**: a real plate carries two conflicting layers — the original print and a handwritten white text box stuck over it during a stock-take. `OCR_PROMPT` states that the handwritten layer **always wins**, and `app/utils/label_normalizer.py` guarantees it: `ah3` → `AH3`, `e18-19` → `E18-19`, `hdbt` → `Đang hoạt động`, `KXĐ` → `Không xác định`. An unrecognised status is kept **verbatim** rather than forced into a default, so a new shop-floor code is never silently lost. The normaliser runs at the API boundary *and* at the sheet writer, so Gemini and PaddleOCR both benefit.
 - **"Không có thông tin" — clear a field on purpose**: OCR reads what is printed, not what is true: a reflection can look like a model number and a smudged line like a workshop. Every field prompt (sequential review and the field menu) offers **🚫 Không có thông tin**, which writes an **empty cell** over the wrong value so it can be filled in by hand later. **Mã MMTB is clearable too, but it is not blanked**: the button is labelled **⛔ Máy không có tem (CHƯA CÓ MÃ)** and saves that phrase, because an empty column B cannot be told apart from a half-finished row, and the phrase is already exempt from the duplicate check and from the QR deep link. It is offered in **every** flow — including the `/n` field menu, where there is no other way to turn a misread code into `CHƯA CÓ MÃ` without walking to the end of the flow.
 - **QR Refresh (`/qrrefresh`)**: Rebuilds the **QRCODE** cell from the row's current data, for one machine or the whole sheet. The QR payload embeds the machine's fields, so it goes stale on any edit — including edits typed directly into Google Sheets, which the bot never sees and which previously could not be refreshed at all. It rewrites a row whose cell is **empty** or holds the old `MMTB|...` text, and leaves a row that already holds an image alone. Telling those apart needs the cell's *grid data*, not its text: Google reports an image cell and an empty cell identically through `get_all_values()` (both `""`), so a text-only check called every row "unchanged" and the command answered "✅ Đã tạo lại QR … Không đổi: N dòng" no matter what had been edited.
 - **Printable Equipment Labels (NEW)**: Every successful save returns a **printable label PNG** for that machine — the six data fields plus the inspection date, and a QR code emitted at **exactly 3x3 cm** at 300 DPI (print at 100% scale). Tape it on the machine: **scanning the QR with any phone camera shows all 7 fields immediately** (6 data fields + inspection date). The code is *self-contained plain text*, so it works **offline, with no app, no bot account and no Telegram round-trip**. Re-issue any time with `/the [mã_mmtb]` (alias `/qr`). The QR stays scannable when printed small: error correction level **Q** (~25% recovery) and the full 4-module quiet zone. Vietnamese diacritics are rendered with a bundled Open Sans font (Apache-2.0, see `assets/fonts/`), so the label looks identical on Windows and on the Linux container. Set `LABEL_ENABLED=false` to go back to the plain QR photo. Batch saves still get one combined grid image.
@@ -228,55 +229,14 @@ eqparsing/
 │   └── utils/                           # Shared utility routines
 │       ├── __init__.py                  # Utils package init
 │       └── validators.py                # Regex validator for equipment code (validate_mmtb)
-├── bot/                                 # Modular Telegram bot package
+├── bot/                                 # Telegram bot supporting services
 │   ├── __init__.py                      # Bot package init
-│   ├── bootstrap.py                     # ApplicationBuilder, handler wiring, lifecycle hooks
-│   ├── config.py                        # Environment loading & endpoint/proxy/path config
-│   ├── constants.py                     # Callback data, field defs, status choices, BOT_COMMANDS
-│   ├── keepalive.py                     # Telegram reachability probe & ASGI /health server
-│   ├── logging_config.py                # Root logging setup
-│   ├── runtime.py                       # Shared sheet_service & duplicate_service singletons
-│   ├── states.py                        # Conversation state constants & BotState enum
-│   ├── handlers/                        # Telegram command, callback, and conversation flows
-│   │   ├── commands.py                  # /start, /help, /hdsd, /list, /top10, /cancel, /ws, /l
-│   │   ├── config_flow.py               # /x structured factory/workshop/location flow
-│   │   ├── edit_flow.py                 # Field-edit callbacks, text input & MMTB warnings
-│   │   ├── errors.py                    # Global Telegram error handler
-│   │   ├── field_picker_flow.py         # Field-picker menu & sequential correction prompts
-│   │   ├── find_flow.py                 # /f, /sua, /edit find-and-update flow
-│   │   ├── manual_flow.py               # /n manual equipment add & model lookup flow
-│   │   ├── multi_image_flow.py          # Multi-image batch OCR collection, review & save
-│   │   ├── note_flow.py                 # Optional NOTE (column G) prompt & input handlers
-│   │   ├── qr_flow.py                   # QR deep-link, /qr (/the), and /qrrefresh flows
-│   │   ├── save_core.py                 # MMTB validation, dedup check & sheet save core
-│   │   └── scan_flow.py                 # Single-image OCR scan & confirmation handlers
-│   ├── services/                        # Service layer
-│   │   ├── __init__.py                  # Services package init
-│   │   ├── duplicate_service.py         # Google Sheets duplicate equipment code check
-│   │   ├── equipment_list_service.py    # /list grouping & pagination formatter
-│   │   ├── label_service.py             # Printable equipment label renderer
-│   │   ├── model_lookup_service.py      # /n model lookup & master list cache
-│   │   ├── name_suggestion_service.py   # Machine-name suggestion ranking & keyboard
-│   │   ├── ocr_client.py                # Async HTTP OCR client & context overrides
-│   │   ├── persistence.py               # Sheet append, label embedding & QR delivery
-│   │   ├── qr_refresh_service.py        # /qrrefresh sheet cell refresh service
-│   │   ├── qr_service.py                # Pure QR label builder (payload, PNG, caption)
-│   │   ├── settings_service.py          # Persistent per-user settings (workshops.json)
-│   │   ├── sheet_image_service.py       # Drive upload & =IMAGE() cell embedding
-│   │   ├── sheet_service.py             # Async wrapper for gspread row lookup and append
-│   │   ├── template_ranking_service.py  # Template usage ranking
-│   │   ├── text_utils.py                # Shared text normalisation (single source of truth)
-│   │   └── top_names_service.py         # Cached machine-name templates tab reader
-│   ├── ui/                              # Keyboards & Vietnamese message templates
-│   │   ├── __init__.py
-│   │   ├── field_picker.py              # Pure field-picker layout & callback parser
-│   │   ├── keyboards.py                 # ReplyKeyboard & InlineKeyboardMarkup builders
-│   │   └── messages.py                  # GUIDE_SECTIONS help content
-│   └── utils/                           # Bot-local utilities
-│       ├── __init__.py
-│       ├── formatting.py                # OCR result, equipment card & batch formatters
-│       ├── kv.py                        # KV lookup, diacritic normalization & position math
-│       └── shims.py                     # _MessageShim adapter for text-based save resume
+│   └── services/                        # Service layer
+│       ├── __init__.py                  # Services package init
+│       ├── duplicate_service.py         # Google Sheets duplicate equipment code check
+│       ├── qr_service.py                # Pure QR label builder (payload, PNG, caption)
+│       ├── sheet_service.py             # Async wrapper for gspread row lookup and append
+│       └── text_utils.py                # Shared text normalisation (single source of truth)
 ├── failed-test/                         # Benchmark dataset of difficult nameplates
 │   ├── raw.json                         # Ground-truth raw OCR inputs from real factory tags
 │   └── *.jpg                            # Test photo samples
@@ -296,7 +256,7 @@ eqparsing/
 ├── diag_sheet.py                        # Diagnostic script to test Google Sheets connectivity & write
 ├── diagnose_failed_cases.py             # Script comparing old vs new machine name extraction
 ├── diagnose_pipeline.py                 # In-depth diagnostic script isolating pipeline drop-off points
-├── initbot.py                           # Thin Telegram bot entrypoint (calls bot.bootstrap.run_bot)
+├── initbot.py                           # Telegram bot daemon entrypoint
 ├── Procfile                             # Deployment command definition for PaaS runtimes
 ├── render.yaml                          # Render.com Blueprint infrastructure specification
 ├── requirements.txt                     # Production Python package requirements
